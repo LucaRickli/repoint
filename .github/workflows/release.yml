@@ -39,7 +39,8 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
-      - run: ./hack/install-manifest.sh "$IMAGE:$TAG" > install.yaml
+      # Pinned by digest so the manifest installs exactly the image that was signed.
+      - run: ./hack/install-manifest.sh "$IMAGE:$TAG@${{ steps.build.outputs.digest }}" > install.yaml
       - run: gh release upload "$TAG" install.yaml --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
