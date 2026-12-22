@@ -161,6 +161,21 @@ func sneak(t *testing.T, pod *corev1.Pod, image string) *corev1.Pod {
 	return pod
 }
 
+// unswapped creates pod without labels, so that a patch scoped by podLabels leaves it on the source, then adds the
+// labels; unlike an image edited in place, that keeps the Pod at generation 1.
+func unswapped(t *testing.T, pod *corev1.Pod, labels map[string]string) *corev1.Pod {
+	t.Helper()
+	pod.Labels = nil
+	if err := k8s.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Labels = labels
+	if err := k8s.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	return pod
+}
+
 // gone finishes a terminating Pod, as the kubelet would.
 func gone(t *testing.T, pod *corev1.Pod) {
 	t.Helper()

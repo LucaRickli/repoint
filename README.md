@@ -71,7 +71,9 @@ The namespaces `kube-system`, `kube-public`, `kube-node-lease` and `repoint-syst
 - **The source is matched as an exact string.** `nginx:1.27.3` and `docker.io/library/nginx:1.27.3` are different sources and need two `ImagePatch` objects. A tenant can avoid a patch by spelling the image differently: repoint remediates, it does not enforce.
 - **Only Pods of ReplicaSets, StatefulSets, DaemonSets and ReplicationControllers are evicted.** Bare Pods, Job Pods and Pods owned by anything else (Tekton, Argo Workflows, operators' own kinds) are swapped when they are created but never evicted, because nothing would recreate them.
 - **Staged upgrades are left alone.** A StatefulSet Pod is not evicted while its StatefulSet holds back a template change, and Pods of `OnDelete` DaemonSets are never evicted, because evicting them would deploy that change. A DaemonSet with misscheduled Pods is not evicted either, because those Pods would not come back.
-- **A replacement that cannot be scheduled** within `readyTimeout` fails its namespace like any other replacement that does not become ready.
+- **A replacement that cannot be scheduled** within `readyTimeout` fails its namespace like any other replacement that does not become ready. Set `readyTimeout` longer than a node scale-up takes.
+- **`readyTimeout` must cover the old Pod's shutdown** where the replacement cannot start before the old Pod is gone, such as a single replica with a ReadWriteOnce volume or a namespace at its resource quota.
+- **A workload with a Pod stuck terminating is not evicted further** until that Pod is gone. Its remaining Pods stay in `matching`.
 - **A Pod whose PodDisruptionBudget never allows a disruption is not rolled.**
 - **The target must be pullable everywhere in scope.** repoint does not add pull secrets. A namespace that cannot pull the target is switched off for the patch.
 - **The target must cover every node platform.** A single-architecture digest breaks Pods on other architectures.

@@ -114,6 +114,7 @@ func TestMaxConcurrent(t *testing.T) {
 	running(t, ns, "b1", ownB, nil, src("conc"))
 	newPatch(t, "conc", rolloutSpec(2))
 	g.step(t, "conc")
+	time.Sleep(time.Second) // a2 must be older than a1's eviction to the second, or it passes for a1's replacement
 	g.off = 31 * time.Second
 	for range 2 {
 		wantInFlight(t, g.step(t, "conc"), ns+"/a1", ns+"/b1")
@@ -319,7 +320,7 @@ func TestFailedNamespace(t *testing.T) {
 	g.off += 6 * time.Minute
 	p = g.step(t, "fail")
 	wantFailed(t, p, bad)
-	wantInFlight(t, p, good+"/q2") // q1 succeeded and the other namespace rolls on
+	wantInFlight(t, p) // q2 was never replaced and its owner is not short of Pods, so its record expired too
 	if !terminating(t, bad, broken.Name) {
 		t.Error("the unready replacement was not deleted")
 	}
@@ -404,39 +405,48 @@ func TestReplacementNotScheduled(t *testing.T) {
 func TestStall(t *testing.T) {
 	g := newRig()
 	ns, tenant := newNS(t, "stall"), newNS(t, "stall-tenant")
-	ownA := own("ReplicaSet", "stall-a")
-	running(t, ns, "a", ownA, nil, src("stall"))
-	running(t, ns, "b", own("ReplicaSet", "stall-b"), nil, src("stall"))
-	newPatch(t, "stall", rolloutSpec(1))
+	web := map[string]string{"app": "web"}
+	ownA, ownB := own("ReplicaSet", "stall-a"), own("ReplicaSet", "stall-b")
+	running(t, ns, "a", ownA, web, src("stall"))
+	running(t, ns, "b", ownB, web, src("stall"))
+	running(t, ns, "c", own("ReplicaSet", "stall-c"), web, src("stall"))
+	spec := rolloutSpec(2)
+	spec.PodLabels = web
+	newPatch(t, "stall", spec)
 	g.off = -time.Second // so that the tenant's Pod below is created after activation
 	g.activate(t, "stall")
 
 	// A Pod that a tenant switched to the source in place is no evidence.
-	sneak(t, mkPod(tenant, "sneaky", nil, nil, ""), src("stall"))
+	sneak(t, mkPod(tenant, "sneaky", nil, web, ""), src("stall"))
 	g.off = 31 * time.Second
-	wantInFlight(t, g.step(t, "stall"), ns+"/a")
+	wantInFlight(t, g.step(t, "stall"), ns+"/a", ns+"/b")
 
-	// The replacement comes back on the source, as it would with the binding deleted.
+	// a's replacement comes back on the source, as it would with the binding deleted.
 	gone(t, getPod(t, ns, "a"))
-	repl := sneak(t, mkPod(ns, "", ownA, nil, ""), src("stall"))
+	repl := unswapped(t, mkPod(ns, "", ownA, nil, src("stall")), web)
 	p := g.step(t, "stall")
 	c := meta.FindStatusCondition(p.Status.Conditions, "Swapping")
 	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "PolicyNotApplied" || !strings.Contains(c.Message, repl.Name) || c.ObservedGeneration != 1 {
 		t.Fatalf("Swapping condition %+v", c)
 	}
-	wantInFlight(t, p)
+	wantInFlight(t, p, ns+"/b")
 	if e := g.events(); !strings.Contains(e, "PolicyNotApplied") {
 		t.Errorf("events %q lack PolicyNotApplied", e)
 	}
 
+	// So does b's, 9 minutes later: new evidence restarts the stall window.
+	g.off += 9 * time.Minute
+	gone(t, getPod(t, ns, "b"))
+	unswapped(t, mkPod(ns, "", ownB, nil, src("stall")), web)
+	wantInFlight(t, g.step(t, "stall"))
 	g.off += 9 * time.Minute
 	wantInFlight(t, g.step(t, "stall"))
-	if terminating(t, ns, "b") {
+	if terminating(t, ns, "c") {
 		t.Fatal("evicted while the policy was not swapping")
 	}
 	g.off += 2 * time.Minute
 	p = g.step(t, "stall")
-	wantInFlight(t, p, ns+"/b")
+	wantInFlight(t, p, ns+"/c")
 	if !meta.IsStatusConditionTrue(p.Status.Conditions, "Swapping") {
 		t.Errorf("conditions %+v, want Swapping True after the stall window", p.Status.Conditions)
 	}
@@ -593,4 +603,103 @@ func TestClockAhead(t *testing.T) {
 	kubelet(t, replacement(t, ns, ownB, src("skew"), dst("skew")), false, "") // running, never Ready
 	g.off += 6 * time.Minute
 	wantFailed(t, g.step(t, "skew"), ns)
+}
+
+// Only a Pod its owner created on the source is evidence: not one planted under a StatefulSet Pod's name, nor an image edited in place.
+func TestPlantedReplacements(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "plant")
+	web := map[string]string{"app": "web"}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns}, Spec: appsv1.StatefulSetSpec{
+		Selector: &metav1.LabelSelector{MatchLabels: web}, ServiceName: "web",
+		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: web}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "example.com/x:1"}}}},
+	}}
+	if err := k8s.Create(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	sts.Status.UpdateRevision = "rev1"
+	if err := k8s.Status().Update(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	running(t, ns, "web-0", ownerOf("StatefulSet", sts), map[string]string{"app": "web", "controller-revision-hash": "rev1"}, src("plant"))
+	ownX := own("ReplicaSet", "plant-x")
+	running(t, ns, "x", ownX, web, src("plant"))
+	running(t, ns, "y", own("ReplicaSet", "plant-y"), web, src("plant"))
+	spec := rolloutSpec(2)
+	spec.PodLabels = web
+	newPatch(t, "plant", spec)
+	g.activate(t, "plant")
+	g.off = 31 * time.Second
+	wantInFlight(t, g.step(t, "plant"), ns+"/web-0", ns+"/x")
+
+	// x's replacement had its image switched to the source in place.
+	gone(t, getPod(t, ns, "x"))
+	sneak(t, mkPod(ns, "", ownX, web, ""), src("plant"))
+	// A tenant plants an unswapped Pod under the evicted StatefulSet Pod's name, without an owner and then with another one.
+	gone(t, getPod(t, ns, "web-0"))
+	for i, owner := range []*metav1.OwnerReference{nil, own("StatefulSet", "plant-other")} {
+		planted := unswapped(t, mkPod(ns, "web-0", owner, nil, src("plant")), web)
+		p := g.step(t, "plant")
+		if c := meta.FindStatusCondition(p.Status.Conditions, "Swapping"); c == nil || c.Status != metav1.ConditionTrue {
+			t.Fatalf("Swapping condition %+v", c)
+		}
+		if i == 0 {
+			wantInFlight(t, p, ns+"/web-0", ns+"/y") // x's record was dropped and y took its slot
+		}
+		gone(t, planted)
+	}
+}
+
+// An evicted Pod stuck terminating no longer holds its slot once its ReplicaSet's replacement is Ready; the owner stays busy.
+func TestStuckTerminating(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "stuck")
+	ownA := own("ReplicaSet", "stuck-a")
+	running(t, ns, "a1", ownA, nil, src("stuck"))
+	running(t, ns, "a2", ownA, nil, src("stuck"))
+	running(t, ns, "b", own("ReplicaSet", "stuck-b"), nil, src("stuck"))
+	newPatch(t, "stuck", rolloutSpec(1))
+	g.activate(t, "stuck")
+	time.Sleep(time.Second) // a2 must be older than a1's eviction to the second, or it passes for a1's replacement
+	g.off = 31 * time.Second
+	wantInFlight(t, g.step(t, "stuck"), ns+"/a1")
+	kubelet(t, replacement(t, ns, ownA, src("stuck"), dst("stuck")), true, "") // a1 never finishes terminating
+	wantInFlight(t, g.step(t, "stuck"), ns+"/b")
+	if terminating(t, ns, "a2") {
+		t.Fatal("a2 evicted while a1 of the same ReplicaSet is still going away")
+	}
+}
+
+// A StatefulSet replaces its Pod only once it is gone: one stuck terminating frees the slot after readyTimeout, without a verdict.
+func TestStuckTerminatingStatefulSet(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "stuck-sts")
+	sel := map[string]string{"app": "x"}
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns}, Spec: appsv1.StatefulSetSpec{
+		Selector: &metav1.LabelSelector{MatchLabels: sel}, ServiceName: "web",
+		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: sel}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "example.com/x:1"}}}},
+	}}
+	if err := k8s.Create(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	sts.Status.UpdateRevision = "rev1"
+	if err := k8s.Status().Update(ctx, sts); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"web-0", "web-1"} {
+		running(t, ns, name, ownerOf("StatefulSet", sts), map[string]string{"controller-revision-hash": "rev1"}, src("stuck-sts"))
+	}
+	newPatch(t, "stuck-sts", rolloutSpec(1))
+	g.step(t, "stuck-sts")
+	g.off = 31 * time.Second
+	wantInFlight(t, g.step(t, "stuck-sts"), ns+"/web-0")
+	g.off += 4 * time.Minute // within the 30s grace period plus readyTimeout
+	wantInFlight(t, g.step(t, "stuck-sts"), ns+"/web-0")
+	g.off += 2 * time.Minute
+	p := g.step(t, "stuck-sts")
+	wantInFlight(t, p)
+	wantFailed(t, p)
+	if terminating(t, ns, "web-1") {
+		t.Fatal("web-1 evicted while web-0 of the same StatefulSet is still going away")
+	}
 }

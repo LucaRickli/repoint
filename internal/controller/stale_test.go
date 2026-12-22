@@ -56,7 +56,7 @@ func TestStaleStatusEvictsNothing(t *testing.T) {
 	wantInFlight(t, getPatch(t, "lagging"))
 }
 
-// lostEviction is a client whose evictions get no answer from the API server.
+// lostEviction is a client whose evictions happen but whose answers are lost.
 type lostEviction struct{ client.Client }
 
 func (c lostEviction) SubResource(sub string) client.SubResourceClient {
@@ -65,19 +65,28 @@ func (c lostEviction) SubResource(sub string) client.SubResourceClient {
 
 type lostSubResource struct{ client.SubResourceClient }
 
-func (lostSubResource) Create(context.Context, client.Object, client.Object, ...client.SubResourceCreateOption) error {
+func (c lostSubResource) Create(ctx context.Context, obj, sub client.Object, opts ...client.SubResourceCreateOption) error {
+	if err := c.SubResourceClient.Create(ctx, obj, sub, opts...); err != nil {
+		return err
+	}
 	return errors.New("connection reset by peer")
 }
 
-// An eviction without an answer may have happened: its record is kept and nothing else is evicted in that pass.
+// An eviction without an answer may have happened: its record is kept, nothing else is evicted in that pass, and the
+// record moves to the API server's clock once the Pod is seen terminating, so its replacement is still recognised.
 func TestUnansweredEvictionKeepsRecord(t *testing.T) {
 	g := newRig()
 	ns := newNS(t, "unanswered")
-	running(t, ns, "a", own("ReplicaSet", "unanswered-a"), nil, src("unanswered"))
+	ownA := own("ReplicaSet", "unanswered-a")
+	running(t, ns, "a", ownA, nil, src("unanswered"))
 	running(t, ns, "b", own("ReplicaSet", "unanswered-b"), nil, src("unanswered"))
 	newPatch(t, "unanswered", rolloutSpec(2))
-	g.step(t, "unanswered")
+	g.activate(t, "unanswered")
 	g.off = 31 * time.Second
 	g.r.Client = lostEviction{k8s}
 	wantInFlight(t, g.step(t, "unanswered"), ns+"/a")
+
+	g.r.Client = k8s
+	kubelet(t, replacement(t, ns, ownA, src("unanswered"), dst("unanswered")), true, "")
+	wantInFlight(t, g.step(t, "unanswered"), ns+"/b")
 }

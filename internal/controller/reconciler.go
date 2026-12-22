@@ -237,6 +237,11 @@ func (s *pass) swapped(pod *corev1.Pod) (statuses []corev1.ContainerStatus, read
 	return statuses, ready && len(names) == 0
 }
 
+// deletionRequested is when the Pod's deletion was requested, on the API server's clock, which also stamps the replacement's creationTimestamp.
+func deletionRequested(pod *corev1.Pod) metav1.Time {
+	return metav1.NewTime(pod.DeletionTimestamp.Add(-time.Duration(ptr.Deref(pod.DeletionGracePeriodSeconds, 0)) * time.Second))
+}
+
 func controllerOf(pod *corev1.Pod) *metav1.OwnerReference {
 	if o := metav1.GetControllerOf(pod); o != nil && ownerAPIVersion[o.Kind] == o.APIVersion {
 		return o
@@ -369,10 +374,18 @@ func roundRobin(pods []*corev1.Pod, last string) []*corev1.Pod {
 
 func (s *pass) evict(ctx context.Context, cands []*corev1.Pod) error {
 	st := &s.p.Status
-	busy := map[types.UID]bool{} // owners with an eviction in flight under any ImagePatch
+	// Owners with an eviction in flight under any ImagePatch, or with a Pod still going away.
+	// Keyed with the namespace, so a Pod forged in one namespace cannot keep another namespace's owner busy.
+	busy := map[string]bool{}
+	key := func(ns string, uid types.UID) string { return ns + "/" + string(uid) }
 	for _, q := range s.all {
 		for _, rec := range q.Status.InFlight {
-			busy[rec.OwnerUID] = true
+			busy[key(rec.Namespace, rec.OwnerUID)] = true
+		}
+	}
+	for i := range s.pods {
+		if o := metav1.GetControllerOf(&s.pods[i]); o != nil && s.pods[i].DeletionTimestamp != nil {
+			busy[key(s.pods[i].Namespace, o.UID)] = true
 		}
 	}
 	attempts, refused := 0, 0
@@ -381,7 +394,7 @@ func (s *pass) evict(ctx context.Context, cands []*corev1.Pod) error {
 		if len(st.InFlight) >= int(s.p.Spec.Rollout.MaxConcurrent) || attempts >= maxAttempts {
 			break
 		}
-		if busy[o.UID] {
+		if busy[key(pod.Namespace, o.UID)] {
 			continue
 		}
 		attempts++
@@ -409,13 +422,11 @@ func (s *pass) evict(ctx context.Context, cands []*corev1.Pod) error {
 			ctrl.LoggerFrom(ctx).Error(err, "evicting Pod", "namespace", pod.Namespace, "pod", pod.Name)
 			break
 		}
-		busy[o.UID] = true
+		busy[key(pod.Namespace, o.UID)] = true
 		// shortcut: a Pod already gone keeps the operator's time, so clock skew can hide its replacement; upgrade if Pods with terminationGracePeriodSeconds 0 are rolled.
 		var live corev1.Pod
 		if err := s.r.Reader.Get(ctx, client.ObjectKeyFromObject(pod), &live); err == nil && live.DeletionTimestamp != nil {
-			// The deletion request on the API server's clock, which also stamps the replacement's creationTimestamp.
-			grace := time.Duration(ptr.Deref(live.DeletionGracePeriodSeconds, 0)) * time.Second
-			st.InFlight[len(st.InFlight)-1].Time = metav1.NewTime(live.DeletionTimestamp.Add(-grace))
+			st.InFlight[len(st.InFlight)-1].Time = deletionRequested(&live)
 		}
 		s.r.Recorder.Eventf(s.p, nil, corev1.EventTypeNormal, "Evicted", "Evict", "evicted Pod %s/%s", pod.Namespace, pod.Name)
 	}
@@ -456,26 +467,32 @@ func (s *pass) resolve(ctx context.Context) {
 // settled reports whether the record is done (or void) and fails the namespace when the replacement does not come up.
 func (s *pass) settled(ctx context.Context, rec *v1alpha1.InFlightEviction) bool {
 	timeout := s.p.Spec.Rollout.ReadyTimeout.Duration
+	if i := slices.IndexFunc(s.pods, func(pod corev1.Pod) bool { return pod.UID == rec.PodUID }); i >= 0 {
+		old := &s.pods[i]
+		switch {
+		case old.DeletionTimestamp == nil:
+			return s.now.Sub(rec.Time.Time) >= time.Minute // the eviction never happened, unless the cache lags behind it
+		case rec.OwnerKind == "StatefulSet":
+			rec.Time = metav1.NewTime(s.now) // it recreates the Pod only after this one is gone, so the wait for one starts then
+		default:
+			rec.Time = deletionRequested(old) // as evict() sets it, in case that save failed or the eviction got no answer
+		}
+		if rec.OwnerKind == "StatefulSet" || rec.OwnerKind == "DaemonSet" {
+			// They replace the Pod only once it is gone: one stuck terminating frees the slot after readyTimeout, without a verdict.
+			return s.now.After(old.DeletionTimestamp.Add(timeout))
+		}
+	}
 	var repl *corev1.Pod
 	for i := range s.pods {
 		pod := &s.pods[i]
-		if pod.Namespace != rec.Namespace {
+		o := metav1.GetControllerOf(pod)
+		if pod.Namespace != rec.Namespace || pod.UID == rec.PodUID || o == nil || o.UID != rec.OwnerUID {
 			continue
 		}
-		if pod.UID == rec.PodUID {
-			if pod.DeletionTimestamp == nil {
-				return s.now.Sub(rec.Time.Time) >= time.Minute // the eviction never happened, unless the cache lags behind it
-			}
-			if rec.OwnerKind == "StatefulSet" {
-				rec.Time = metav1.NewTime(s.now) // it recreates the Pod only after this one is gone, so the wait for one starts then
-			}
-			return false
-		}
-		isRepl := false
-		if rec.OwnerKind == "StatefulSet" {
-			isRepl = pod.Name == rec.Pod // recreated under the same name
-		} else if o := metav1.GetControllerOf(pod); o != nil && o.UID == rec.OwnerUID {
-			isRepl = pod.CreationTimestamp.Unix() >= rec.Time.Unix() // one-second resolution
+		isRepl := pod.Name == rec.Pod // a StatefulSet recreates the Pod under its name
+		if rec.OwnerKind != "StatefulSet" {
+			// shortcut: one-second resolution, so a sibling created in the eviction's second can pass for the replacement; upgrade if scale-ups during rollouts show it.
+			isRepl = pod.CreationTimestamp.Unix() >= rec.Time.Unix()
 		}
 		if isRepl && (repl == nil || pod.CreationTimestamp.Before(&repl.CreationTimestamp)) {
 			repl = pod
@@ -483,7 +500,10 @@ func (s *pass) settled(ctx context.Context, rec *v1alpha1.InFlightEviction) bool
 	}
 	if repl != nil {
 		if Matches(s.p, repl) {
-			s.setSwapping(metav1.ConditionFalse, "PolicyNotApplied", fmt.Sprintf("replacement Pod %s/%s was not swapped", repl.Namespace, repl.Name))
+			if repl.Generation == 1 { // created on the source: an image edited in place bumps the generation
+				meta.RemoveStatusCondition(&s.p.Status.Conditions, "Swapping") // new evidence restarts the stall window
+				s.setSwapping(metav1.ConditionFalse, "PolicyNotApplied", fmt.Sprintf("replacement Pod %s/%s was not swapped", repl.Namespace, repl.Name))
+			}
 			return true
 		}
 		if _, ready := s.swapped(repl); ready || !runsTarget(s.p, repl) {
