@@ -1,0 +1,121 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: repoint-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: repoint
+  namespace: repoint-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: repoint
+rules:
+  - apiGroups: [repoint.rickli.dev]
+    resources: [imagepatches]
+    verbs: [get, list, watch]
+  - apiGroups: [repoint.rickli.dev]
+    resources: [imagepatches/status]
+    verbs: [update, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [replicasets, statefulsets, daemonsets]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [replicationcontrollers]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: repoint
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: repoint
+subjects:
+  - kind: ServiceAccount
+    name: repoint
+    namespace: repoint-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: repoint-leader-election
+  namespace: repoint-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: repoint-leader-election
+  namespace: repoint-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: repoint-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: repoint
+    namespace: repoint-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: repoint
+  namespace: repoint-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: repoint
+  template:
+    metadata:
+      labels:
+        app: repoint
+    spec:
+      serviceAccountName: repoint
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: repoint
+          image: ghcr.io/lucarickli/repoint:latest
+          ports:
+            - name: probes
+              containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probes
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probes
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
