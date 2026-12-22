@@ -9,7 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,30 +25,17 @@ type rig struct {
 
 func newRig() *rig {
 	g := &rig{}
-	g.r = &Reconciler{Client: k8s, Reader: k8s, Recorder: record.NewFakeRecorder(1000), Now: func() time.Time { return time.Now().Add(g.off) }}
+	g.r = &Reconciler{Client: k8s, Reader: k8s, Recorder: events.NewFakeRecorder(1000), Now: func() time.Time { return time.Now().Add(g.off) }}
 	return g
 }
 
-// step runs one reconcile. Pod creationTimestamps come from the real clock, so records stamped by a clock that runs
-// ahead are clamped to real time; otherwise a Pod the test creates next would not count as their replacement.
+// step runs one reconcile. The rig's clock runs ahead of the API server's whenever off > 0.
 func (g *rig) step(t *testing.T, name string) *v1alpha1.ImagePatch {
 	t.Helper()
 	if _, err := g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}); err != nil {
 		t.Fatal(err)
 	}
-	p := getPatch(t, name)
-	clamped := false
-	for i := range p.Status.InFlight {
-		if rec := &p.Status.InFlight[i]; rec.Time.After(time.Now()) {
-			rec.Time, clamped = metav1.Now(), true
-		}
-	}
-	if clamped {
-		if err := k8s.Status().Update(ctx, p); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return p
+	return getPatch(t, name)
 }
 
 // activate runs the first reconcile and waits until admission sees the patch as active.
@@ -158,6 +145,20 @@ func running(t *testing.T, ns, name string, owner *metav1.OwnerReference, labels
 func replacement(t *testing.T, ns string, owner *metav1.OwnerReference, source, target string) *corev1.Pod {
 	t.Helper()
 	return admitUntil(t, mkPod(ns, "", owner, nil, source), target)
+}
+
+// sneak creates pod on another image and switches it to image in place: admission sees only the CREATE.
+func sneak(t *testing.T, pod *corev1.Pod, image string) *corev1.Pod {
+	t.Helper()
+	pod.Spec.Containers[0].Image = "example.com/other:1"
+	if err := k8s.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Spec.Containers[0].Image = image
+	if err := k8s.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	return pod
 }
 
 // gone finishes a terminating Pod, as the kubelet would.

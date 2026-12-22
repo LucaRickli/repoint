@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 	"github.com/lucarickli/repoint/api/v1alpha1"
 )
 
-// staleClient lists ImagePatches from a snapshot, as a lagging cache would.
+// staleClient lists ImagePatches from a snapshot, as a read that another status write overtook.
 type staleClient struct {
 	client.Client
 	snap *v1alpha1.ImagePatchList
@@ -45,7 +46,7 @@ func TestStaleStatusEvictsNothing(t *testing.T) {
 	if err := k8s.Status().Update(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	g.r.Client = staleClient{Client: k8s, snap: snap}
+	g.r.Reader = staleClient{Client: k8s, snap: snap}
 	if _, err := g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "lagging"}}); !apierrors.IsConflict(err) {
 		t.Fatalf("got %v, want a conflict", err)
 	}
@@ -53,4 +54,30 @@ func TestStaleStatusEvictsNothing(t *testing.T) {
 		t.Fatal("evicted although the record could not be written")
 	}
 	wantInFlight(t, getPatch(t, "lagging"))
+}
+
+// lostEviction is a client whose evictions get no answer from the API server.
+type lostEviction struct{ client.Client }
+
+func (c lostEviction) SubResource(sub string) client.SubResourceClient {
+	return lostSubResource{c.Client.SubResource(sub)}
+}
+
+type lostSubResource struct{ client.SubResourceClient }
+
+func (lostSubResource) Create(context.Context, client.Object, client.Object, ...client.SubResourceCreateOption) error {
+	return errors.New("connection reset by peer")
+}
+
+// An eviction without an answer may have happened: its record is kept and nothing else is evicted in that pass.
+func TestUnansweredEvictionKeepsRecord(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "unanswered")
+	running(t, ns, "a", own("ReplicaSet", "unanswered-a"), nil, src("unanswered"))
+	running(t, ns, "b", own("ReplicaSet", "unanswered-b"), nil, src("unanswered"))
+	newPatch(t, "unanswered", rolloutSpec(2))
+	g.step(t, "unanswered")
+	g.off = 31 * time.Second
+	g.r.Client = lostEviction{k8s}
+	wantInFlight(t, g.step(t, "unanswered"), ns+"/a")
 }

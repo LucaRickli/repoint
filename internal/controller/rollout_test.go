@@ -11,7 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -23,7 +23,7 @@ func (g *rig) events() string {
 	var out []string
 	for {
 		select {
-		case e := <-g.r.Recorder.(*record.FakeRecorder).Events:
+		case e := <-g.r.Recorder.(*events.FakeRecorder).Events:
 			out = append(out, e)
 		default:
 			return strings.Join(out, "\n")
@@ -158,7 +158,8 @@ func TestStatefulSetAndDaemonSet(t *testing.T) {
 	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "agent", Namespace: ns}, Spec: appsv1.DaemonSetSpec{
 		Selector: sel, Template: tmpl, UpdateStrategy: appsv1.DaemonSetUpdateStrategy{Type: appsv1.OnDeleteDaemonSetStrategyType},
 	}}
-	for _, o := range []client.Object{sts, ds} {
+	moved := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "moved", Namespace: ns}, Spec: appsv1.DaemonSetSpec{Selector: sel, Template: tmpl}}
+	for _, o := range []client.Object{sts, ds, moved} {
 		if err := k8s.Create(ctx, o); err != nil {
 			t.Fatal(err)
 		}
@@ -167,18 +168,30 @@ func TestStatefulSetAndDaemonSet(t *testing.T) {
 	if err := k8s.Status().Update(ctx, sts); err != nil {
 		t.Fatal(err)
 	}
+	moved.Status.NumberMisscheduled = 1 // its Pods may sit on nodes it no longer targets
+	if err := k8s.Status().Update(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
 	hash := func(h string) map[string]string { return map[string]string{"controller-revision-hash": h} }
 	running(t, ns, "web-0", ownerOf("StatefulSet", sts), hash("rev1"), src("sts"))
 	running(t, ns, "web-1", ownerOf("StatefulSet", sts), hash("rev2"), src("sts"))
 	running(t, ns, "agent-x", ownerOf("DaemonSet", ds), hash("rev1"), src("sts"))
-	newPatch(t, "sts", rolloutSpec(3))
+	running(t, ns, "moved-x", ownerOf("DaemonSet", moved), hash("rev1"), src("sts"))
+	newPatch(t, "sts", rolloutSpec(4))
 	g.step(t, "sts")
 	g.off = 31 * time.Second
 	p := g.step(t, "sts")
 	wantInFlight(t, p, ns+"/web-1")
-	if p.Status.Skipped != 2 || terminating(t, ns, "web-0") || terminating(t, ns, "agent-x") {
-		t.Fatalf("skipped %d, want 2 with web-0 and agent-x untouched", p.Status.Skipped)
+	if p.Status.Skipped != 3 || terminating(t, ns, "web-0") || terminating(t, ns, "agent-x") || terminating(t, ns, "moved-x") {
+		t.Fatalf("skipped %d, want 3 with web-0, agent-x and moved-x untouched", p.Status.Skipped)
 	}
+
+	// The StatefulSet recreates web-1 under its name once the old Pod is gone; that is its replacement.
+	wantInFlight(t, g.step(t, "sts"), ns+"/web-1")
+	gone(t, getPod(t, ns, "web-1"))
+	settle(t)
+	kubelet(t, admitUntil(t, mkPod(ns, "web-1", ownerOf("StatefulSet", sts), hash("rev2"), src("sts")), dst("sts")), true, "")
+	wantInFlight(t, g.step(t, "sts"))
 }
 
 // Case 8.
@@ -263,7 +276,10 @@ func TestInFlightResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.off = 31 * time.Second
-	// "alive" is still there without a deletionTimestamp, so its eviction never happened.
+	// "alive" is still there without a deletionTimestamp, which may be the cache lagging behind its eviction...
+	wantInFlight(t, g.step(t, "infl"), ns+"/alive", ns+"/dying")
+	g.off = 61 * time.Second
+	// ...but not for a minute: its eviction never happened.
 	wantInFlight(t, g.step(t, "infl"), ns+"/dying")
 }
 
@@ -297,7 +313,7 @@ func TestFailedNamespace(t *testing.T) {
 	kubelet(t, broken, false, "")
 	kubelet(t, replacement(t, good, ownQ, src("fail"), dst("fail")), true, "")
 	p := g.step(t, "fail")
-	wantFailed(t, p)                          // scheduled just now: no verdict
+	wantFailed(t, p)                          // created just now: no verdict
 	wantInFlight(t, p, bad+"/p1", good+"/q2") // q1 succeeded at once and q2 took its slot
 
 	g.off += 6 * time.Minute
@@ -361,13 +377,13 @@ func TestNoReplacement(t *testing.T) {
 	wantInFlight(t, p)
 }
 
-// Case 13.
+// Case 13: readyTimeout counts from creation, scheduled or not.
 func TestReplacementNotScheduled(t *testing.T) {
 	g := newRig()
-	ns := newNS(t, "unsched")
+	ns, other := newNS(t, "unsched"), newNS(t, "unsched-b")
 	ownA := own("ReplicaSet", "unsched-a")
 	running(t, ns, "a", ownA, nil, src("unsched"))
-	running(t, ns, "b", own("ReplicaSet", "unsched-b"), nil, src("unsched"))
+	running(t, other, "b", own("ReplicaSet", "unsched-b"), nil, src("unsched"))
 	newPatch(t, "unsched", rolloutSpec(1))
 	g.activate(t, "unsched")
 	g.off = 31 * time.Second
@@ -376,49 +392,53 @@ func TestReplacementNotScheduled(t *testing.T) {
 	pending := mkPod(ns, "", ownA, nil, src("unsched"))
 	pending.Spec.NodeName = ""
 	admitUntil(t, pending, dst("unsched"))
+	wantInFlight(t, g.step(t, "unsched"), ns+"/a")
 
-	g.off += time.Hour
+	g.off += 6 * time.Minute
 	p := g.step(t, "unsched")
-	wantFailed(t, p)
-	wantInFlight(t, p, ns+"/a")
-	if terminating(t, ns, "b") {
-		t.Fatal("the slot was released for an unscheduled replacement")
-	}
+	wantFailed(t, p, ns)
+	wantInFlight(t, p, other+"/b") // the slot is free again
 }
 
-// Case 14.
+// Case 14: only the operator's own evictions are evidence that the policy is not swapping.
 func TestStall(t *testing.T) {
 	g := newRig()
-	ns := newNS(t, "stall")
-	running(t, ns, "old", own("ReplicaSet", "stall-old"), nil, src("stall"))
+	ns, tenant := newNS(t, "stall"), newNS(t, "stall-tenant")
+	ownA := own("ReplicaSet", "stall-a")
+	running(t, ns, "a", ownA, nil, src("stall"))
+	running(t, ns, "b", own("ReplicaSet", "stall-b"), nil, src("stall"))
 	newPatch(t, "stall", rolloutSpec(1))
+	g.off = -time.Second // so that the tenant's Pod below is created after activation
 	g.activate(t, "stall")
 
-	// A spec edit switches the policy off until the next reconcile, so the next Pod stays on the source.
-	p := getPatch(t, "stall")
-	p.Spec.Rollout.MaxConcurrent = 2
-	if err := k8s.Update(ctx, p); err != nil {
-		t.Fatal(err)
-	}
-	settle(t)
-	g.off = -time.Minute // the new generation restarts activation before the Pod below is created
-	fresh := running(t, ns, "fresh", own("ReplicaSet", "stall-fresh"), nil, src("stall"))
-	p = g.step(t, "stall")
-	if p.Generation != 2 || p.Status.InFlight != nil {
-		t.Fatalf("generation %d inFlight %v", p.Generation, p.Status.InFlight)
-	}
-	g.off = 0
-	p = g.step(t, "stall")
+	// A Pod that a tenant switched to the source in place is no evidence.
+	sneak(t, mkPod(tenant, "sneaky", nil, nil, ""), src("stall"))
+	g.off = 31 * time.Second
+	wantInFlight(t, g.step(t, "stall"), ns+"/a")
+
+	// The replacement comes back on the source, as it would with the binding deleted.
+	gone(t, getPod(t, ns, "a"))
+	repl := sneak(t, mkPod(ns, "", ownA, nil, ""), src("stall"))
+	p := g.step(t, "stall")
 	c := meta.FindStatusCondition(p.Status.Conditions, "Swapping")
-	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "PolicyNotApplied" || !strings.Contains(c.Message, fresh.Name) || c.ObservedGeneration != 2 {
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "PolicyNotApplied" || !strings.Contains(c.Message, repl.Name) || c.ObservedGeneration != 1 {
 		t.Fatalf("Swapping condition %+v", c)
 	}
 	wantInFlight(t, p)
-	if terminating(t, ns, "old") || terminating(t, ns, "fresh") {
-		t.Fatal("evicted while the policy was not swapping")
-	}
 	if e := g.events(); !strings.Contains(e, "PolicyNotApplied") {
 		t.Errorf("events %q lack PolicyNotApplied", e)
+	}
+
+	g.off += 9 * time.Minute
+	wantInFlight(t, g.step(t, "stall"))
+	if terminating(t, ns, "b") {
+		t.Fatal("evicted while the policy was not swapping")
+	}
+	g.off += 2 * time.Minute
+	p = g.step(t, "stall")
+	wantInFlight(t, p, ns+"/b")
+	if !meta.IsStatusConditionTrue(p.Status.Conditions, "Swapping") {
+		t.Errorf("conditions %+v, want Swapping True after the stall window", p.Status.Conditions)
 	}
 }
 
@@ -430,6 +450,12 @@ func TestPullError(t *testing.T) {
 	g.activate(t, "pull")
 	pod := replacement(t, ns, own("ReplicaSet", "pull-a"), src("pull"), dst("pull"))
 	kubelet(t, pod, false, "ImagePullBackOff")
+	// A container that ran before and now waits on a pull error: a registry blip, not a broken target.
+	ran := kubelet(t, replacement(t, newNS(t, "pull-blip"), own("ReplicaSet", "pull-b"), src("pull"), dst("pull")), false, "ImagePullBackOff")
+	ran.Status.ContainerStatuses[0].RestartCount = 1
+	if err := k8s.Status().Update(ctx, ran); err != nil {
+		t.Fatal(err)
+	}
 	g.off = 31 * time.Second
 	wantFailed(t, g.step(t, "pull"))
 	g.off += 6 * time.Minute
@@ -455,4 +481,116 @@ func TestPaused(t *testing.T) {
 	if terminating(t, ns, "a") || p.Status.Matching != 1 {
 		t.Fatalf("a terminating %v matching %d, want false and 1", terminating(t, ns, "a"), p.Status.Matching)
 	}
+}
+
+// Pausing is a spec edit that keeps failedNamespaces; unpausing is the retry.
+func TestPauseKeepsFailedNamespaces(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "pausefail")
+	newPatch(t, "pausefail", rolloutSpec(1))
+	g.activate(t, "pausefail")
+	kubelet(t, replacement(t, ns, own("ReplicaSet", "pausefail-a"), src("pausefail"), dst("pausefail")), false, "ImagePullBackOff")
+	g.off = 6 * time.Minute
+	wantFailed(t, g.step(t, "pausefail"), ns)
+
+	pause := func(paused bool) *v1alpha1.ImagePatch {
+		p := getPatch(t, "pausefail")
+		p.Spec.Paused = paused
+		if err := k8s.Update(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		return g.step(t, "pausefail")
+	}
+	wantFailed(t, pause(true), ns)
+	settle(t)
+	if got := admit(t, mkPod(ns, "", own("ReplicaSet", "pausefail-new"), nil, src("pausefail"))); images(got)[0] != src("pausefail") {
+		t.Errorf("new Pod in the failed namespace was swapped to %v while paused", images(got))
+	}
+	wantFailed(t, pause(false))
+}
+
+// Two patches on different containers of one ReplicaSet: one eviction in flight for the owner across both.
+func TestTwoPatchesOneOwner(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "two")
+	rs := own("ReplicaSet", "two")
+	for _, name := range []string{"p1", "p2"} {
+		pod := mkPod(ns, name, rs, nil, src("two-app"))
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "sidecar", Image: src("two-side")})
+		if err := k8s.Create(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		kubelet(t, pod, true, "")
+	}
+	newPatch(t, "two-app", rolloutSpec(1))
+	newPatch(t, "two-side", rolloutSpec(1))
+	g.step(t, "two-app")
+	g.step(t, "two-side")
+	g.off = 31 * time.Second
+	wantInFlight(t, g.step(t, "two-app"), ns+"/p1")
+	wantInFlight(t, g.step(t, "two-side"))
+	if terminating(t, ns, "p2") {
+		t.Fatal("both Pods of one ReplicaSet evicted at once")
+	}
+}
+
+// A tenant's Pod with a forged controller owner that cannot be read must not stop the reconcile for everyone.
+func TestForgedOwner(t *testing.T) {
+	g := newRig()
+	victim, tenant := newNS(t, "forge-victim"), newNS(t, "forge-tenant")
+	newPatch(t, "forge", rolloutSpec(1))
+	g.activate(t, "forge")
+	kubelet(t, replacement(t, victim, own("ReplicaSet", "forge-v"), src("forge"), dst("forge")), false, "ImagePullBackOff")
+	forged := &metav1.OwnerReference{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "a/b", UID: "forged", Controller: ptr.To(true)}
+	sneak(t, mkPod(tenant, "evil", forged, nil, ""), src("forge"))
+	g.off = 10 * time.Minute
+	p := g.step(t, "forge")
+	wantFailed(t, p, victim)
+	if p.Status.Skipped != 1 {
+		t.Errorf("skipped %d, want 1 (the Pod with the forged owner)", p.Status.Skipped)
+	}
+}
+
+// Clean-up in a failed namespace stops after cleanupWindow: a patched Pod that goes unready later is left alone.
+func TestCleanupWindow(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "blip")
+	newPatch(t, "blip", rolloutSpec(1))
+	g.activate(t, "blip")
+	healthy := replacement(t, ns, own("ReplicaSet", "blip-h"), src("blip"), dst("blip"))
+	kubelet(t, healthy, true, "")
+	kubelet(t, replacement(t, ns, own("ReplicaSet", "blip-b"), src("blip"), dst("blip")), false, "ImagePullBackOff")
+	g.off = 6 * time.Minute
+	wantFailed(t, g.step(t, "blip"), ns)
+	if terminating(t, ns, healthy.Name) {
+		t.Fatal("a Ready patched Pod was deleted")
+	}
+	g.off += 11 * time.Minute
+	kubelet(t, healthy, false, "") // a readiness probe blips
+	g.step(t, "blip")
+	if terminating(t, ns, healthy.Name) {
+		t.Error("a patched Pod that went unready after the clean-up window was deleted")
+	}
+}
+
+// The operator's clock runs 2s ahead of the API server's; replacements are still recognised and judged.
+func TestClockAhead(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "skew")
+	ownA, ownB := own("ReplicaSet", "skew-a"), own("ReplicaSet", "skew-b")
+	running(t, ns, "a", ownA, nil, src("skew"))
+	running(t, ns, "b", ownB, nil, src("skew"))
+	newPatch(t, "skew", rolloutSpec(1))
+	g.off = -28 * time.Second // activated 30s before the clock below reads real time + 2s
+	g.activate(t, "skew")
+	g.off = 2 * time.Second
+	wantInFlight(t, g.step(t, "skew"), ns+"/a")
+	gone(t, getPod(t, ns, "a"))
+	kubelet(t, replacement(t, ns, ownA, src("skew"), dst("skew")), true, "")
+	wantInFlight(t, g.step(t, "skew"), ns+"/b") // a's replacement was recognised as Ready
+
+	gone(t, getPod(t, ns, "b"))
+	kubelet(t, replacement(t, ns, ownB, src("skew"), dst("skew")), false, "") // running, never Ready
+	g.off += 6 * time.Minute
+	wantFailed(t, g.step(t, "skew"), ns)
 }

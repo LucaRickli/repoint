@@ -14,7 +14,26 @@ spec:
     singular: imagepatch
   scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Active")].status
+      name: Active
+      type: string
+    - jsonPath: .status.matching
+      name: Matching
+      type: integer
+    - jsonPath: .status.patched
+      name: Patched
+      type: integer
+    - jsonPath: .status.blocked
+      name: Blocked
+      type: integer
+    - jsonPath: .status.skipped
+      name: Skipped
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: ImagePatch replaces the image spec.source with spec.target in

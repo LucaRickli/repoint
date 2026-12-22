@@ -24,6 +24,12 @@ var (
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Active",type=string,JSONPath=`.status.conditions[?(@.type=="Active")].status`
+// +kubebuilder:printcolumn:name="Matching",type=integer,JSONPath=`.status.matching`
+// +kubebuilder:printcolumn:name="Patched",type=integer,JSONPath=`.status.patched`
+// +kubebuilder:printcolumn:name="Blocked",type=integer,JSONPath=`.status.blocked`
+// +kubebuilder:printcolumn:name="Skipped",type=integer,JSONPath=`.status.skipped`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="name must be at most 63 characters because it becomes an annotation key"
 type ImagePatch struct {
 	metav1.TypeMeta   `json:",inline"`
@@ -100,19 +106,19 @@ type ImagePatchStatus struct {
 
 	// Matching counts Pods still on the source that the rollout will evict.
 	// +optional
-	Matching int32 `json:"matching,omitempty"`
+	Matching int32 `json:"matching"` // the counters have no omitempty so that kubectl shows 0 rather than a blank
 
 	// Patched counts Pods running the target.
 	// +optional
-	Patched int32 `json:"patched,omitempty"`
+	Patched int32 `json:"patched"`
 
 	// Blocked counts Pods whose eviction was refused.
 	// +optional
-	Blocked int32 `json:"blocked,omitempty"`
+	Blocked int32 `json:"blocked"`
 
 	// Skipped counts matching Pods that are never evicted.
 	// +optional
-	Skipped int32 `json:"skipped,omitempty"`
+	Skipped int32 `json:"skipped"`
 }
 
 type FailedNamespace struct {

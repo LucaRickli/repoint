@@ -8,6 +8,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/klog/v2/textlogger"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -28,6 +29,7 @@ func main() {
 	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
+		Cache:                  cache.Options{DefaultTransform: cache.TransformStripManagedFields()},
 		LeaderElection:         true, // the lease lives in the namespace the Pod runs in
 		LeaderElectionID:       "repoint",
 		HealthProbeBindAddress: ":8081",
@@ -39,7 +41,7 @@ func main() {
 	r := &controller.Reconciler{
 		Client:   mgr.GetClient(),
 		Reader:   mgr.GetAPIReader(),
-		Recorder: mgr.GetEventRecorderFor("repoint"), // core/v1 Events, which the RBAC grants
+		Recorder: mgr.GetEventRecorder("repoint"), // events.k8s.io/v1 Events, which the RBAC grants
 		Now:      time.Now,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {

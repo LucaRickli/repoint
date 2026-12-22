@@ -9,7 +9,7 @@ You have a patched image (from [Copa](https://github.com/project-copacetic/copac
 - **Declare.** An `ImagePatch` names the source image, the target image by digest, the scope and the rollout pace.
 - **New Pods.** One static `MutatingAdmissionPolicy` takes the `ImagePatch` objects as parameters and swaps the image when a Pod is created. There is no webhook server and no certificate to run.
 - **Running Pods.** The operator evicts Pods that still run the source image, a few at a time, through the Eviction API, so PodDisruptionBudgets are enforced by the API server. Their owners recreate them and the policy swaps the image.
-- **Failure.** If a replacement does not become ready, or a swapped Pod cannot pull the target, the patch is switched off for that namespace and its broken Pods are deleted, so they come back on the original image. Other namespaces carry on.
+- **Failure.** If a replacement is not ready within `readyTimeout` of being created, or a swapped Pod cannot pull the target, the patch is switched off for that namespace. For the next ten minutes, swapped Pods there that are not Ready are deleted, so they come back on the original image. Other namespaces carry on.
 - **Record.** Every swapped Pod carries the annotation `repoint.rickli.dev/<patch name>` with its original image. Progress is in the `ImagePatch` status.
 
 The operator never writes an image itself. It can evict and delete Pods and write `ImagePatch` status; nothing else.
@@ -54,7 +54,7 @@ spec:
 | Field | Meaning |
 | --- | --- |
 | condition `Active` | `True` once the operator has accepted this version of the spec. `False` with reason `Conflict` when an older `ImagePatch` has the same source, or its source or target chains into this one. |
-| condition `Swapping` | `False` when a Pod created after activation was not swapped. The operator stops evicting until that clears. |
+| condition `Swapping` | `False` when the Pod that replaced an evicted one came back unswapped, which means the policy is not applying. The operator stops evicting for ten minutes. |
 | `matching` | Pods still on the source that the rollout will evict. |
 | `patched` | Pods running the target. |
 | `blocked` | Pods whose eviction was refused, usually by a PodDisruptionBudget. |
@@ -62,7 +62,7 @@ spec:
 | `failedNamespaces` | Namespaces where the patch is switched off, with the Pod and reason. |
 | `inFlight` | Evictions waiting for their replacement. |
 
-Editing the spec switches the patch off until the operator has checked the new version, and clears `failedNamespaces`, so an edit is also how you retry after fixing the cause of a failure.
+Editing the spec switches the patch off until the operator has checked the new version. Unless the patch is paused, an edit also clears `failedNamespaces`. So pause to investigate a failure, and unpause to retry once the cause is fixed.
 
 The namespaces `kube-system`, `kube-public`, `kube-node-lease` and `repoint-system` are never patched.
 
@@ -70,7 +70,8 @@ The namespaces `kube-system`, `kube-public`, `kube-node-lease` and `repoint-syst
 
 - **The source is matched as an exact string.** `nginx:1.27.3` and `docker.io/library/nginx:1.27.3` are different sources and need two `ImagePatch` objects. A tenant can avoid a patch by spelling the image differently: repoint remediates, it does not enforce.
 - **Only Pods of ReplicaSets, StatefulSets, DaemonSets and ReplicationControllers are evicted.** Bare Pods, Job Pods and Pods owned by anything else (Tekton, Argo Workflows, operators' own kinds) are swapped when they are created but never evicted, because nothing would recreate them.
-- **Staged upgrades are left alone.** A StatefulSet Pod is not evicted while its StatefulSet holds back a template change, and Pods of `OnDelete` DaemonSets are never evicted, because evicting them would deploy that change.
+- **Staged upgrades are left alone.** A StatefulSet Pod is not evicted while its StatefulSet holds back a template change, and Pods of `OnDelete` DaemonSets are never evicted, because evicting them would deploy that change. A DaemonSet with misscheduled Pods is not evicted either, because those Pods would not come back.
+- **A replacement that cannot be scheduled** within `readyTimeout` fails its namespace like any other replacement that does not become ready.
 - **A Pod whose PodDisruptionBudget never allows a disruption is not rolled.**
 - **The target must be pullable everywhere in scope.** repoint does not add pull secrets. A namespace that cannot pull the target is switched off for the patch.
 - **The target must cover every node platform.** A single-architecture digest breaks Pods on other architectures.
