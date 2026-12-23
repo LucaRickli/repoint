@@ -108,6 +108,7 @@ spec:
 ## Limits
 
 - **The source is matched as an exact string.** `nginx:1.27.3` and `docker.io/library/nginx:1.27.3` are different sources and need two `ImagePatch` objects. A tenant can avoid a patch by spelling the image differently: repoint remediates, it does not enforce.
+- **A source is a name, not an image content.** repoint cannot tell which image a tag points at. Use it for version tags that are never re-pushed, such as `nginx:1.27.3`, which is what GitOps setups normally deploy: when the chart moves to a fixed version, the patch stops matching by itself. Do not use it for moving tags such as `latest` or `1.27`: if the tag is re-pushed with the fix, the patch keeps swapping to the older patched image until you delete the `ImagePatch`.
 - **Only Pods of ReplicaSets, StatefulSets, DaemonSets and ReplicationControllers are evicted.** Bare Pods, Job Pods and Pods owned by anything else (Tekton, Argo Workflows, operators' own kinds) are swapped when they are created but never evicted, because nothing would recreate them.
 - **Staged upgrades are left alone.** A StatefulSet Pod is not evicted while its StatefulSet holds back a template change, and Pods of `OnDelete` DaemonSets are never evicted, because evicting them would deploy that change. A DaemonSet with misscheduled Pods is not evicted either, because those Pods would not come back.
 - **A replacement that cannot be scheduled** within `readyTimeout` fails its namespace like any other replacement that does not become ready. Set `readyTimeout` longer than a node scale-up takes.
