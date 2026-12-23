@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"regexp"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -25,6 +29,14 @@ import (
 	"github.com/lucarickli/repoint/api/v1alpha1"
 )
 
+const (
+	maxRequests  = 200     // per cosign call; a real image takes about 15
+	maxBodyBytes = 4 << 20 // per cosign call, after HTTP decompression; a real image takes about 15KiB
+)
+
+// Real signatures and bundles take a few KiB, and at cosign's default of 128MiB one of them can use up the operator's memory.
+func init() { os.Setenv("COSIGN_MAX_ATTACHMENT_SIZE", "32KiB") }
+
 // Image returns nil when signer has signed target, which must be pinned by digest, in either cosign storage format.
 func Image(ctx context.Context, target string, signer v1alpha1.TrustedSignerSpec) error {
 	ref, err := name.NewDigest(target)
@@ -32,9 +44,14 @@ func Image(ctx context.Context, target string, signer v1alpha1.TrustedSignerSpec
 		return err
 	}
 	// Remote options replace cosign's defaults, keychain included; without WithContext registry calls ignore ctx.
-	co := &cosign.CheckOpts{RegistryClientOpts: []ociremote.Option{ociremote.WithRemoteOptions(
-		remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain),
-	)}}
+	// Each call gets its own budget, or the bundle path could use up the legacy path's.
+	regOpts := func() []ociremote.Option {
+		return []ociremote.Option{ociremote.WithRemoteOptions(
+			remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithTransport(&budget{}),
+			remote.WithRetryBackoff(remote.Backoff{Steps: 1}), // retry sleeps ignore ctx, and a failed verification is retried in a minute anyway
+		)}
+	}
+	co := &cosign.CheckOpts{}
 	switch k := signer.Keyless; {
 	case signer.Key != "" && k == nil:
 		pub, err := cryptoutils.UnmarshalPEMToPublicKey([]byte(signer.Key)) // not cosign's pkg/signature, which links KMS and PKCS11
@@ -62,6 +79,7 @@ func Image(ctx context.Context, target string, signer v1alpha1.TrustedSignerSpec
 	}
 
 	bco := *co
+	bco.RegistryClientOpts = regOpts()
 	bco.NewBundleFormat = true
 	bco.ClaimVerifier = cosign.IntotoSubjectClaimVerifier // nil by default
 	atts, _, berr := cosign.VerifyImageAttestations(ctx, ref, &bco)
@@ -72,11 +90,49 @@ func Image(ctx context.Context, target string, signer v1alpha1.TrustedSignerSpec
 		return nil
 	}
 	lco := *co
+	lco.RegistryClientOpts = regOpts()
 	lco.ClaimVerifier = cosign.SimpleClaimVerifier // nil by default, and then a .sig copied from another digest verifies
 	if _, _, err := cosign.VerifyImageSignatures(ctx, ref, &lco); err != nil {
 		return fmt.Errorf("bundle: %v; legacy: %w", berr, err)
 	}
 	return nil
+}
+
+// budget bounds one cosign call: the target picks the registry, and cosign keeps every referrer it can parse.
+type budget struct{ requests, bytes atomic.Int64 } // the legacy path reads layers concurrently
+
+func (b *budget) RoundTrip(r *http.Request) (*http.Response, error) {
+	if b.requests.Add(1) > maxRequests {
+		if r.Body != nil {
+			r.Body.Close()
+		}
+		return nil, fmt.Errorf("more than %d registry requests", maxRequests)
+	}
+	resp, err := remote.DefaultTransport.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		// Errors end up in the ImagePatch status, and the URL may be any internal one; the status code is enough.
+		resp.Body.Close()
+		resp.Body, resp.ContentLength = http.NoBody, 0
+		return resp, nil
+	}
+	resp.Body = &budgetBody{resp.Body, b}
+	return resp, nil
+}
+
+type budgetBody struct {
+	io.ReadCloser
+	b *budget
+}
+
+func (r *budgetBody) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if r.b.bytes.Add(int64(n)) > maxBodyBytes {
+		return n, fmt.Errorf("registry responses exceed %d bytes", maxBodyBytes)
+	}
+	return n, err
 }
 
 // signs reports whether one of the verified bundles is a signature: any attestation by the signer (SBOM, provenance) verifies too.

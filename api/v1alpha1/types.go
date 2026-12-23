@@ -144,6 +144,7 @@ type InFlightEviction struct {
 }
 
 type SignedBy struct {
+	Target     string    `json:"target"`
 	Name       string    `json:"name"`
 	UID        types.UID `json:"uid"`
 	Generation int64     `json:"generation"`

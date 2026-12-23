@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -36,6 +37,7 @@ const (
 	requeue          = 10 * time.Second
 	verifyTimeout    = 30 * time.Second
 	verifyRetry      = time.Minute
+	listTimeout      = 10 * time.Second
 )
 
 // ownerAPIVersion lists the controller owners whose Pods are evicted.
@@ -77,6 +79,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.Reader.List(ctx, &all); err != nil {
 		return ctrl.Result{}, err
 	}
+	maps.DeleteFunc(r.untrustedAt, func(uid types.UID, _ time.Time) bool {
+		return !slices.ContainsFunc(all.Items, func(q v1alpha1.ImagePatch) bool { return q.UID == uid })
+	})
 	i := slices.IndexFunc(all.Items, func(q v1alpha1.ImagePatch) bool { return q.Name == req.Name })
 	if i < 0 {
 		return ctrl.Result{}, nil
@@ -136,14 +141,14 @@ func (s *pass) run(ctx context.Context, blockedBy string) error {
 	return nil
 }
 
-// activate sets the Active condition; a new generation restarts the activation time, clears signedBy and, unless paused, failedNamespaces.
+// activate sets the Active condition; a new generation restarts the activation time and, unless paused, clears failedNamespaces.
+// signedBy survives other edits: it names the target it vouched for.
 func (s *pass) activate(ctx context.Context, blockedBy string) error {
 	p := s.p
 	if old := meta.FindStatusCondition(p.Status.Conditions, "Active"); old == nil || old.ObservedGeneration != p.Generation {
 		if !p.Spec.Paused {
 			p.Status.FailedNamespaces = nil
 		}
-		p.Status.SignedBy = nil // it vouched for the old target
 		meta.RemoveStatusCondition(&p.Status.Conditions, "Active")
 	}
 	c := metav1.Condition{
@@ -167,15 +172,18 @@ func (s *pass) activate(ctx context.Context, blockedBy string) error {
 func (s *pass) trust(ctx context.Context) (string, error) {
 	p, r := s.p, s.r
 	var signers v1alpha1.TrustedSignerList
-	if err := r.Client.List(ctx, &signers); err != nil {
+	lctx, cancel := context.WithTimeout(ctx, listTimeout) // a cache that never syncs, as without list RBAC, blocks until ctx ends
+	err := r.Client.List(lctx, &signers)
+	cancel()
+	if err != nil {
 		return "", err // never "no signers", which would switch verification off
 	}
-	if len(signers.Items) == 0 {
+	if len(signers.Items) == 0 { // signers being deleted count, so deleting the last one does not switch verification off early
 		p.Status.SignedBy = nil
 		return "", nil
 	}
 	if by := p.Status.SignedBy; by != nil && slices.ContainsFunc(signers.Items, func(t v1alpha1.TrustedSigner) bool {
-		return t.UID == by.UID && t.Generation == by.Generation
+		return by.Target == p.Spec.Target && t.UID == by.UID && t.Generation == by.Generation && t.DeletionTimestamp == nil
 	}) {
 		return "", nil
 	}
@@ -184,15 +192,28 @@ func (s *pass) trust(ctx context.Context) (string, error) {
 	if c := meta.FindStatusCondition(p.Status.Conditions, "Active"); c != nil && c.Reason == "Untrusted" && s.now.Sub(r.untrustedAt[p.UID]) < verifyRetry {
 		return c.Message, nil
 	}
-	slices.SortFunc(signers.Items, func(a, b v1alpha1.TrustedSigner) int { return strings.Compare(a.Name, b.Name) })
+	// Key signers first: a keyless one may spend the whole timeout waiting for the Sigstore root.
+	slices.SortFunc(signers.Items, func(a, b v1alpha1.TrustedSigner) int {
+		if (a.Spec.Keyless == nil) != (b.Spec.Keyless == nil) {
+			if a.Spec.Keyless == nil {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
 	// shortcut: verification runs in the single reconcile worker, so an unreachable registry delays every other patch by up to 30s per unverified patch per minute; move it to its own goroutine when that hurts.
 	vctx, cancel := context.WithTimeout(ctx, verifyTimeout)
 	defer cancel()
 	var errs []string
 	for _, t := range signers.Items {
+		if t.DeletionTimestamp != nil {
+			errs = append(errs, t.Name+": being deleted")
+			continue
+		}
 		err := r.Verify(vctx, p.Spec.Target, t.Spec)
 		if err == nil {
-			p.Status.SignedBy = &v1alpha1.SignedBy{Name: t.Name, UID: t.UID, Generation: t.Generation}
+			p.Status.SignedBy = &v1alpha1.SignedBy{Target: p.Spec.Target, Name: t.Name, UID: t.UID, Generation: t.Generation}
 			delete(r.untrustedAt, p.UID)
 			return "", nil
 		}

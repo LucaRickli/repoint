@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -303,15 +304,19 @@ func TestConflicts(t *testing.T) {
 	active(t, g.step(t, "conf-3"), metav1.ConditionTrue, "Activated")
 }
 
-// trusting stubs Verify: keys starting with "good" verify any target; each call's key is recorded.
+// trusting stubs Verify: a signer whose key (or keyless subject) starts with "good" verifies any target; each call records that string.
 func (g *rig) trusting() *[]string {
 	calls := []string{}
 	g.r.Verify = func(_ context.Context, _ string, s v1alpha1.TrustedSignerSpec) error {
-		calls = append(calls, s.Key)
-		if strings.HasPrefix(s.Key, "good") {
+		id := s.Key
+		if s.Keyless != nil {
+			id = s.Keyless.Subject
+		}
+		calls = append(calls, id)
+		if strings.HasPrefix(id, "good") {
 			return nil
 		}
-		return errors.New("no signature\nby " + s.Key)
+		return errors.New("no signature\nby " + id)
 	}
 	return &calls
 }
@@ -327,12 +332,31 @@ func wantCalls(t *testing.T, calls *[]string, want ...string) {
 // newSigner creates a key signer; the stub decides by key alone, so it need not be PEM.
 func newSigner(t *testing.T, name, key string) *v1alpha1.TrustedSigner {
 	t.Helper()
-	s := &v1alpha1.TrustedSigner{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.TrustedSignerSpec{Key: key}}
+	return createSigner(t, &v1alpha1.TrustedSigner{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.TrustedSignerSpec{Key: key}})
+}
+
+// createSigner creates s and removes it, finalizers included, when the test ends: signers are cluster-wide, and one left
+// behind would make every later test verify.
+func createSigner(t *testing.T, s *v1alpha1.TrustedSigner) *v1alpha1.TrustedSigner {
+	t.Helper()
 	if err := k8s.Create(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { // signers are cluster-wide: one left behind would make every later test verify
-		if err := client.IgnoreNotFound(k8s.Delete(ctx, &v1alpha1.TrustedSigner{ObjectMeta: metav1.ObjectMeta{Name: name}})); err != nil {
+	t.Cleanup(func() {
+		cur := &v1alpha1.TrustedSigner{}
+		if err := k8s.Get(ctx, client.ObjectKey{Name: s.Name}, cur); err != nil {
+			if !apierrors.IsNotFound(err) {
+				t.Error(err)
+			}
+			return
+		}
+		if len(cur.Finalizers) > 0 {
+			cur.Finalizers = nil
+			if err := k8s.Update(ctx, cur); err != nil {
+				t.Error(err)
+			}
+		}
+		if err := client.IgnoreNotFound(k8s.Delete(ctx, cur)); err != nil {
 			t.Error(err)
 		}
 	})
@@ -343,7 +367,7 @@ func wantSignedBy(t *testing.T, p *v1alpha1.ImagePatch, s *v1alpha1.TrustedSigne
 	t.Helper()
 	var want *v1alpha1.SignedBy
 	if s != nil {
-		want = &v1alpha1.SignedBy{Name: s.Name, UID: s.UID, Generation: s.Generation}
+		want = &v1alpha1.SignedBy{Target: p.Spec.Target, Name: s.Name, UID: s.UID, Generation: s.Generation}
 	}
 	if got := p.Status.SignedBy; !reflect.DeepEqual(got, want) {
 		t.Fatalf("signedBy %+v, want %+v", got, want)
@@ -491,20 +515,152 @@ func TestUntrustedRetry(t *testing.T) {
 	wantCalls(t, calls, "bad")
 }
 
-// failingSigners cannot list TrustedSigners, as a cache that never synced.
-type failingSigners struct{ client.Client }
-
-func (c failingSigners) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	if _, ok := list.(*v1alpha1.TrustedSignerList); ok {
-		return errors.New("timed out waiting for cache to be synced")
+// A verified patch stays active and swapping through an edit that keeps its target, even while it could not be verified again.
+func TestPauseDuringOutage(t *testing.T) {
+	g := newRig()
+	g.trusting()
+	s := newSigner(t, "outage", "good")
+	newPatch(t, "outage", rolloutSpec(1))
+	wantSignedBy(t, g.step(t, "outage"), s)
+	calls := 0
+	g.r.Verify = func(context.Context, string, v1alpha1.TrustedSignerSpec) error {
+		calls++
+		return errors.New("registry unreachable")
 	}
-	return c.Client.List(ctx, list, opts...)
+	p := getPatch(t, "outage")
+	p.Spec.Paused = true
+	if err := k8s.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	p = g.step(t, "outage")
+	active(t, p, metav1.ConditionTrue, "Activated")
+	wantSignedBy(t, p, s)
+	if calls != 0 {
+		t.Errorf("verified %d times with the target unchanged", calls)
+	}
+	settle(t)
+	replacement(t, "team-a", own("ReplicaSet", "outage-new"), src("outage"), dst("outage"))
 }
 
-// A failed read of the TrustedSigners fails the reconcile: it never counts as no signer.
+// A new target is verified at once, and the patch is off while that fails.
+func TestNewTarget(t *testing.T) {
+	g := newRig()
+	g.trusting()
+	s := newSigner(t, "retarget", "good")
+	newPatch(t, "retarget", rolloutSpec(1))
+	wantSignedBy(t, g.step(t, "retarget"), s)
+	var targets []string
+	g.r.Verify = func(_ context.Context, target string, _ v1alpha1.TrustedSignerSpec) error {
+		targets = append(targets, target)
+		return errors.New("no signature")
+	}
+	p := getPatch(t, "retarget")
+	p.Spec.Target = dst("retarget-2")
+	if err := k8s.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	p = g.step(t, "retarget")
+	active(t, p, metav1.ConditionFalse, "Untrusted")
+	wantSignedBy(t, p, nil)
+	if !slices.Equal(targets, []string{dst("retarget-2")}) {
+		t.Errorf("verified %q, want the new target once", targets)
+	}
+	settle(t)
+	if got := admit(t, mkPod("team-a", "", own("ReplicaSet", "retarget-new"), nil, src("retarget"))); images(got)[0] != src("retarget") {
+		t.Errorf("new Pod swapped to %v with an unverified target", images(got))
+	}
+}
+
+// A signer being deleted, held by a finalizer, no longer vouches, but still counts as a signer.
+func TestTerminatingSigner(t *testing.T) {
+	g := newRig()
+	calls := g.trusting()
+	a := newSigner(t, "term-a", "bad")
+	b := createSigner(t, &v1alpha1.TrustedSigner{
+		ObjectMeta: metav1.ObjectMeta{Name: "term-b", Finalizers: []string{"example.com/hold"}},
+		Spec:       v1alpha1.TrustedSignerSpec{Key: "good"},
+	})
+	newPatch(t, "term", rolloutSpec(1))
+	wantSignedBy(t, g.step(t, "term"), b)
+	wantCalls(t, calls, "bad", "good")
+
+	if err := k8s.Delete(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	c := active(t, g.step(t, "term"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls, "bad")
+	if !strings.Contains(c.Message, "term-b: being deleted") {
+		t.Errorf("message %q lacks the signer being deleted", c.Message)
+	}
+	newPatch(t, "term-new", rolloutSpec(1))
+	active(t, g.step(t, "term-new"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls, "bad")
+
+	// The last signer, being deleted: verification stays on.
+	if err := k8s.Delete(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	g.off = 61 * time.Second
+	active(t, g.step(t, "term"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls)
+}
+
+// Key signers go first, then keyless ones, each by name: a keyless signer may wait for the Sigstore root for the whole timeout.
+func TestKeySignersFirst(t *testing.T) {
+	g := newRig()
+	calls := g.trusting()
+	for _, name := range []string{"order-a", "order-c"} {
+		createSigner(t, &v1alpha1.TrustedSigner{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.TrustedSignerSpec{
+			Keyless: &v1alpha1.Keyless{Issuer: "https://issuer.example.com", Subject: "keyless-" + name},
+		}})
+	}
+	newSigner(t, "order-b", "key-order-b")
+	newSigner(t, "order-d", "key-order-d")
+	newPatch(t, "order", rolloutSpec(1))
+	active(t, g.step(t, "order"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls, "key-order-b", "key-order-d", "keyless-order-a", "keyless-order-c")
+}
+
+// The retry times of deleted patches are dropped.
+func TestUntrustedAtPruned(t *testing.T) {
+	g := newRig()
+	g.trusting()
+	newSigner(t, "prune", "bad")
+	for _, name := range []string{"prune-1", "prune-2"} {
+		newPatch(t, name, rolloutSpec(1))
+		active(t, g.step(t, name), metav1.ConditionFalse, "Untrusted")
+		if err := k8s.Delete(ctx, getPatch(t, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "prune-2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(g.r.untrustedAt); n != 0 {
+		t.Errorf("%d retry times kept for deleted patches", n)
+	}
+}
+
+// unsyncedSigners lists TrustedSigners like a cache that never syncs, as without list RBAC: it blocks until ctx ends.
+type unsyncedSigners struct {
+	client.Client
+	t *testing.T
+}
+
+func (c unsyncedSigners) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1alpha1.TrustedSignerList); !ok {
+		return c.Client.List(ctx, list, opts...)
+	}
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > listTimeout {
+		c.t.Error("TrustedSigners listed without a short deadline: the only worker would hang")
+	}
+	return context.DeadlineExceeded // where the wait would end
+}
+
+// A TrustedSigner read that does not complete fails the reconcile in bounded time: it never counts as no signer.
 func TestSignerListError(t *testing.T) {
 	g := newRig()
-	g.r.Client = failingSigners{k8s}
+	g.r.Client = unsyncedSigners{k8s, t}
 	newPatch(t, "listerr", rolloutSpec(1))
 	if _, err := g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "listerr"}}); err == nil {
 		t.Fatal("reconciled without reading the TrustedSigners")

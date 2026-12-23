@@ -44,6 +44,11 @@ pods_all() {
 
 patch_field() { [[ "$(k get imagepatch "$1" -o jsonpath="$2")" == "$3" ]]; }
 
+# untrusted PATCH TEXT: Active is False with reason Untrusted and a message containing TEXT.
+untrusted() {
+  [[ "$(k get imagepatch "$1" -o jsonpath='{.status.conditions[?(@.type=="Active")].reason} {.status.conditions[?(@.type=="Active")].message}')" == "Untrusted "*"$2"* ]]
+}
+
 # pods_annotated NAMESPACE PATCH VALUE: all three Pods carry repoint.rickli.dev/PATCH=VALUE.
 pods_annotated() {
   local out
@@ -119,9 +124,11 @@ spec:
   namespaces: [e2e-ok]
   rollout: {readyTimeout: 60s}
 EOF
-wait_for 120 "e2e-ok untrusted with the wrong signer" patch_field e2e-ok '{.status.conditions[?(@.type=="Active")].reason}' Untrusted
-pods_all e2e-ok 3 registry.k8s.io/pause:3.9
-echo "ok: e2e-ok Pods still on the source"
+# The identity check itself refused it, not a timeout.
+wait_for 150 "e2e-ok untrusted with the wrong signer" untrusted e2e-ok "none of the expected identities matched"
+# A Pod created now goes through admission: it must stay on the source.
+k -n e2e-ok delete pod "$(k -n e2e-ok get pods -o jsonpath='{.items[0].metadata.name}')"
+wait_for 120 "e2e-ok replacement Pod admitted on the source" pods_all e2e-ok 3 registry.k8s.io/pause:3.9
 signer krel-trust@k8s-releng-prod.iam.gserviceaccount.com
 # Up to 60s until the failed verification is retried, 30s settle, then one eviction per 10s poll at best.
 wait_for 400 "e2e-ok Pods on the target" pods_all e2e-ok 3 "$target"

@@ -104,6 +104,8 @@ spec:
           env:
             - name: DOCKER_CONFIG
               value: /registry
+            - name: GOMEMLIMIT
+              value: 200MiB
           volumeMounts:
             - name: registry
               mountPath: /registry

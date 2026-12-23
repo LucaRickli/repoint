@@ -266,6 +266,8 @@ spec:
                     type: integer
                   name:
                     type: string
+                  target:
+                    type: string
                   uid:
                     description: |-
                       UID is a type that holds unique ID values, including UUIDs.  Because we
@@ -275,6 +277,7 @@ spec:
                 required:
                 - generation
                 - name
+                - target
                 - uid
                 type: object
               skipped:

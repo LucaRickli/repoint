@@ -1,16 +1,28 @@
 package verify
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,9 +36,16 @@ import (
 	clisign "github.com/sigstore/cosign/v3/cmd/cosign/cli/sign"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
 	cbundle "github.com/sigstore/cosign/v3/pkg/cosign/bundle"
+	"github.com/sigstore/cosign/v3/pkg/oci/mutate"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
+	"github.com/sigstore/cosign/v3/pkg/oci/static"
+	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
+	protodsse "github.com/sigstore/protobuf-specs/gen/pb-go/dsse"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
+	"github.com/sigstore/sigstore/pkg/signature/payload"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/lucarickli/repoint/api/v1alpha1"
 )
@@ -207,6 +226,268 @@ func TestKeyAttestationIsNoSignature(t *testing.T) {
 	}
 	if err := Image(t.Context(), img.String(), v1alpha1.TrustedSignerSpec{Key: pub}); err == nil || !strings.Contains(err.Error(), "not signatures") {
 		t.Fatalf("got %v, want the attestation refused", err)
+	}
+}
+
+// attacker is a repository pusher's own key and a self-signed certificate for it.
+type attacker struct {
+	key     *ecdsa.PrivateKey
+	certDER []byte
+}
+
+func newAttacker(t *testing.T) *attacker {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		EmailAddresses: []string{"attacker@example.com"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &attacker{key: k, certDER: der}
+}
+
+func (a *attacker) sign(t *testing.T, msg []byte) []byte {
+	t.Helper()
+	h := sha256.Sum256(msg)
+	s, err := ecdsa.SignASN1(rand.Reader, a.key, h[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// A .sig layer signed with the pusher's key and carrying the pusher's certificate does not pass a key signer.
+func TestAttackLegacyCertificate(t *testing.T) {
+	h := newHermetic(t, false)
+	d := h.push(t, "victim")
+	a := newAttacker(t)
+	p, err := payload.Cosign{Image: d}.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: a.certDER})
+	sig, err := static.NewSignature(p, base64.StdEncoding.EncodeToString(a.sign(t, p)), static.WithCertChain(certPEM, certPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	se, err := ociremote.SignedEntity(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if se, err = mutate.AttachSignatureToEntity(se, sig); err != nil {
+		t.Fatal(err)
+	}
+	if err := ociremote.WriteSignatures(d.Repository, se); err != nil {
+		t.Fatal(err)
+	}
+	if err := Image(t.Context(), d.String(), v1alpha1.TrustedSignerSpec{Key: h.pub}); err == nil || !strings.Contains(err.Error(), "invalid signature") {
+		t.Fatalf("got %v, want the pusher's signature refused", err)
+	}
+}
+
+// A sign/v1 bundle signed by the pusher with a certificate as verification material does not pass a key signer.
+func TestAttackBundleCertificate(t *testing.T) {
+	h := newHermetic(t, false)
+	d := h.push(t, "victim")
+	a := newAttacker(t)
+	stmt := []byte(`{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"x","digest":{"sha256":"` +
+		strings.TrimPrefix(d.DigestStr(), "sha256:") + `"}}],"predicateType":"https://sigstore.dev/cosign/sign/v1","predicate":{}}`)
+	const pt = "application/vnd.in-toto+json"
+	b, err := protojson.Marshal(&protobundle.Bundle{
+		MediaType: "application/vnd.dev.sigstore.bundle.v0.3+json",
+		VerificationMaterial: &protobundle.VerificationMaterial{
+			Content: &protobundle.VerificationMaterial_Certificate{Certificate: &protocommon.X509Certificate{RawBytes: a.certDER}},
+		},
+		Content: &protobundle.Bundle_DsseEnvelope{DsseEnvelope: &protodsse.Envelope{
+			Payload: stmt, PayloadType: pt, Signatures: []*protodsse.Signature{{Sig: a.sign(t, fmt.Appendf(nil, "DSSEv1 %d %s %d %s", len(pt), pt, len(stmt), stmt))}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ociremote.WriteAttestationNewBundleFormat(d, b, "https://sigstore.dev/cosign/sign/v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Image(t.Context(), d.String(), v1alpha1.TrustedSignerSpec{Key: h.pub}); err == nil || !strings.Contains(err.Error(), "expected key signature, not certificate") {
+		t.Fatalf("got %v, want the certificate refused", err)
+	}
+}
+
+// With a tag and a digest, the digest is verified, not the tag.
+func TestAttackTagPlusDigest(t *testing.T) {
+	h := newHermetic(t, false)
+	signed, unsigned := h.push(t, "app"), h.push(t, "app")
+	h.sign(t, signed, false)
+	img, err := remote.Image(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(signed.Context().Tag("latest"), img); err != nil {
+		t.Fatal(err)
+	}
+	if err := Image(t.Context(), h.host+"/app:latest@"+unsigned.DigestStr(), v1alpha1.TrustedSignerSpec{Key: h.pub}); err == nil {
+		t.Fatal("the tag of a signed image made an unsigned digest pass")
+	}
+	if err := Image(t.Context(), h.host+"/app:other@"+signed.DigestStr(), v1alpha1.TrustedSignerSpec{Key: h.pub}); err != nil {
+		t.Fatalf("signed digest with a tag: %v", err)
+	}
+}
+
+// hostile is a registry run by whoever writes the ImagePatch: it answers /v2/ and the given paths, 404 elsewhere, and
+// counts requests. It returns the target in repository x.
+func hostile(t *testing.T, paths map[string]http.HandlerFunc) (string, *atomic.Int64) {
+	t.Helper()
+	reqs := &atomic.Int64{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs.Add(1)
+		if h, ok := paths[r.URL.Path]; ok {
+			h(w, r)
+		} else if r.URL.Path != "/v2/" {
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://") + "/x" + zeroDigest, reqs
+}
+
+var (
+	sigTagPath    = "/v2/x/manifests/sha256-" + strings.TrimPrefix(zeroDigest, "@sha256:") + ".sig"
+	referrersPath = "/v2/x/referrers/" + strings.TrimPrefix(zeroDigest, "@")
+)
+
+func sha(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
+
+func serve(contentType string, body []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.Write(body)
+	}
+}
+
+// manifest is an OCI manifest with one layer; extra is appended to the layer's descriptor.
+func manifest(mediaType string, size int, digest, extra string) []byte {
+	return fmt.Appendf(nil, `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",`+
+		`"config":{"mediaType":"application/vnd.oci.empty.v1+json","size":2,"digest":%q},"layers":[{"mediaType":%q,"size":%d,"digest":%q%s}]}`,
+		sha([]byte("{}")), mediaType, size, digest, extra)
+}
+
+// index is an OCI index listing n manifests that do not exist.
+func index(n int) []byte {
+	b := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[`)
+	for i := range n {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = fmt.Appendf(b, `{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":1,"digest":"sha256:%064x"}`, i)
+	}
+	return append(b, "]}"...)
+}
+
+const ociManifest, ociIndex = "application/vnd.oci.image.manifest.v1+json", "application/vnd.oci.image.index.v1+json"
+
+// largeSig is a .sig manifest whose one layer declares 120MiB.
+var largeSig = manifest("application/vnd.dev.cosign.simplesigning.v1+json", 120<<20, largeLayer, `,"annotations":{"dev.cosignproject.cosign/signature":"AAAA"}`)
+
+var largeLayer = "sha256:" + strings.Repeat("cd", 32)
+
+// A .sig layer that declares 120MiB is refused before it is fetched, which also shows the 32KiB cap parsed.
+func TestHostileLargeSignature(t *testing.T) {
+	var blobGets atomic.Int64
+	target, _ := hostile(t, map[string]http.HandlerFunc{
+		sigTagPath:                  serve(ociManifest, largeSig),
+		"/v2/x/blobs/" + largeLayer: func(w http.ResponseWriter, r *http.Request) { blobGets.Add(1); http.NotFound(w, r) },
+	})
+	err := Image(t.Context(), target, v1alpha1.TrustedSignerSpec{Key: otherKey(t)})
+	if err == nil || !strings.Contains(err.Error(), "exceeded the limit (32768)") || blobGets.Load() != 0 {
+		t.Fatalf("got %v after %d blob GETs, want the layer refused at 32KiB without a fetch", err, blobGets.Load())
+	}
+}
+
+// A bundle referrer of 1MiB packed into about 1KiB of gzip is refused at 32KiB of decompressed bytes.
+func TestHostileGzipBundle(t *testing.T) {
+	var gz bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&gz, gzip.BestCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(zw, `{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{"publicKey":{"hint":"x"}},`+
+		`"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json","signatures":[{"sig":"AAAA"}],"payload":"`)
+	zw.Write(bytes.Repeat([]byte("A"), 1<<20))
+	io.WriteString(zw, `"}}`)
+	zw.Close()
+	blob := gz.Bytes()
+	m := manifest("application/vnd.dev.sigstore.bundle.v0.3+json", len(blob), sha(blob), "")
+	target, _ := hostile(t, map[string]http.HandlerFunc{
+		referrersPath: serve(ociIndex, fmt.Appendf(nil, `{"schemaVersion":2,"mediaType":%q,"manifests":[{"mediaType":%q,"size":%d,"digest":%q}]}`,
+			ociIndex, ociManifest, len(m), sha(m))),
+		"/v2/x/manifests/" + sha(m): serve(ociManifest, m),
+		"/v2/x/blobs/" + sha(blob):  serve("application/octet-stream", blob),
+	})
+	if err := Image(t.Context(), target, v1alpha1.TrustedSignerSpec{Key: otherKey(t)}); err == nil || !strings.Contains(err.Error(), "no valid bundles exist") {
+		t.Fatalf("got %v, want the bundle refused before it is parsed", err)
+	}
+}
+
+// An index of thousands of referrers stops at the request budget, and leaves the legacy path its own.
+func TestHostileManyReferrers(t *testing.T) {
+	target, reqs := hostile(t, map[string]http.HandlerFunc{referrersPath: serve(ociIndex, index(2000)), sigTagPath: serve(ociManifest, largeSig)})
+	err := Image(t.Context(), target, v1alpha1.TrustedSignerSpec{Key: otherKey(t)})
+	if err == nil || !strings.Contains(err.Error(), "exceeded the limit") || reqs.Load() > 2*maxRequests {
+		t.Fatalf("got %v after %d requests, want at most %d and the legacy path to reach the .sig", err, reqs.Load(), 2*maxRequests)
+	}
+}
+
+// A referrers index over 4MiB is refused, though HTTP gzip makes it small on the wire, and the deadline holds.
+func TestHostileLargeIndex(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(index(50_000))
+	zw.Close()
+	target, _ := hostile(t, map[string]http.HandlerFunc{referrersPath: func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", ociIndex)
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Write(gz.Bytes())
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := Image(ctx, target, v1alpha1.TrustedSignerSpec{Key: otherKey(t)})
+	if el := time.Since(start); err == nil || !strings.Contains(err.Error(), "registry responses exceed") || el > 3*time.Second {
+		t.Fatalf("got %v after %s, want the index refused within the 2s deadline", err, el)
+	}
+}
+
+// Error bodies stay out of the error, which reaches the ImagePatch status: the target may name any internal service.
+func TestHostileErrorBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, "internal-only SECRET-BODY")
+	}))
+	defer srv.Close()
+	err := Image(t.Context(), strings.TrimPrefix(srv.URL, "http://")+"/x"+zeroDigest, v1alpha1.TrustedSignerSpec{Key: otherKey(t)})
+	if err == nil || strings.Contains(err.Error(), "SECRET-BODY") {
+		t.Fatalf("got %v, want an error without the response body", err)
+	}
+}
+
+// A registry answering 503 is not retried: the retry sleeps ignore the deadline.
+func TestNoRetries(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v2/" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	start := time.Now()
+	err := Image(t.Context(), strings.TrimPrefix(srv.URL, "http://")+"/x"+zeroDigest, v1alpha1.TrustedSignerSpec{Key: otherKey(t)})
+	if el := time.Since(start); err == nil || el > time.Second {
+		t.Fatalf("got %v after %s, want a quick error", err, el)
 	}
 }
 

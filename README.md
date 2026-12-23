@@ -54,7 +54,7 @@ spec:
 
 | Field | Meaning |
 | --- | --- |
-| condition `Active` | `True` once the operator has accepted this version of the spec. `False` with reason `Conflict` when an older `ImagePatch` has the same source, or its source or target chains into this one. `False` with reason `Untrusted` when no trusted signer has signed the target. |
+| condition `Active` | `True` once the operator has accepted this version of the spec. `False` with reason `Conflict` when an older `ImagePatch` has the same source, or its source or target chains into this one. `False` with reason `Untrusted` when no trusted signer's signature on the target could be verified: it is unsigned, signed by someone else, or the registry or Sigstore could not be reached. |
 | condition `Swapping` | `False` when the Pod that replaced an evicted one came back unswapped, which means the policy is not applying. The operator stops evicting for ten minutes. |
 | `matching` | Pods still on the source that the rollout will evict. |
 | `patched` | Pods running the target. |
@@ -97,12 +97,13 @@ spec:
 ```
 
 - **Untrusted patches** show `Active=False` with reason `Untrusted` and the error per signer in the message. They are retried every minute, so signing the image or adding the signer is enough.
-- **When it is checked.** When a patch is created or its spec changes, and again when the signer that vouched for it is edited or deleted. A registry outage or an operator restart never switches off a patch that was verified.
+- **When it is checked.** When a patch is created or its target changes, and again when the signer that vouched for it is edited or deleted. A registry outage or an operator restart never switches off a patch that was verified.
 - **Switching it on later** stops unsigned patches from swapping new Pods. Pods that were already swapped keep running the target.
 - **Formats.** Both the bundle that cosign 3 attaches to the image and the older `sha256-<digest>.sig` tag are read. The signature must be in the target's own repository.
 - **Private registries.** Put the credentials in a Secret named `repoint-registry` of type `kubernetes.io/dockerconfigjson` in `repoint-system`, then restart the operator.
-- **Network.** The operator needs outbound HTTPS to the target's registry and, for keyless signers, to `tuf-repo-cdn.sigstore.dev`.
-- **Access.** Let only cluster admins write `TrustedSigner`. Deleting the last one switches verification off.
+- **Network.** The operator needs outbound HTTPS to the target's registry, to the token and storage hosts that registry redirects to, and, for keyless signers, to `tuf-repo-cdn.sigstore.dev`. A registry addressed by a private IP address or as `localhost` is contacted over plain HTTP.
+- **Access.** Let only cluster admins write `TrustedSigner`. Deleting the last one switches verification off. Write access to `imagepatches/status` (also granted by `imagepatches/*` or `*`) lets its holder mark any patch active and verified; grant it only to the operator.
+- **Egress.** The operator contacts whatever host a target names. If people other than cluster admins can write `ImagePatch`, restrict the operator's egress with a NetworkPolicy.
 
 ## Limits
 
@@ -117,7 +118,8 @@ spec:
 - **The target must cover every node platform.** A single-architecture digest breaks Pods on other architectures.
 - **A validating policy that rejects the target** (a registry allowlist, a signature check) blocks creation of the swapped Pods until the operator has switched the namespace off.
 - **Without a `TrustedSigner`, write access to `ImagePatch` is as powerful as cluster-admin**: it chooses the image that workloads run. With one, it can still choose any image a trusted signer has ever signed, including old ones. Limit which tenants a patch reaches with `namespaces`, not `podLabels`, since tenants set their own labels.
-- **A key signature carries no timestamp and no transparency-log entry.** A leaked key cannot be limited to a period; replace the `TrustedSigner`.
+- **repoint does not check a key signature's timestamp or transparency-log entry.** A leaked key cannot be limited to a period; replace the `TrustedSigner`.
+- **A target with more than about 50 signatures and attestations attached cannot be verified.** The operator stops after 200 registry requests and 4 MiB per signature format, and ignores signatures larger than 32 KiB, so that a hostile registry cannot exhaust it.
 - **An untrusted patch still counts in the conflict rule.** An older untrusted patch blocks a newer one with the same source until it is deleted.
 - **Not supported:** Notation signatures, private Sigstore instances, signatures stored in another repository.
 - **Ephemeral containers** are not swapped.
