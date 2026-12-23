@@ -30,9 +30,18 @@ import (
 )
 
 const (
-	maxRequests  = 200     // per cosign call; a real image takes about 15
-	maxBodyBytes = 4 << 20 // per cosign call, after HTTP decompression; a real image takes about 15KiB
+	maxRequests = 200 // per cosign call; a real image takes about 15
+	// Per cosign call, after HTTP decompression; a real image takes at most about 63KB. cosign keeps a .sig layer's bundle
+	// annotation parsed into interface{} values at about 45 times its size, so 4MiB would already cost about 180MiB.
+	maxBodyBytes = 1 << 20
 )
+
+// transport is ggcr's with response headers capped: the body budget does not see them, and Go allows 10MB per response.
+var transport = func() *http.Transport {
+	t := remote.DefaultTransport.(*http.Transport).Clone()
+	t.MaxResponseHeaderBytes = 64 << 10
+	return t
+}()
 
 // Real signatures and bundles take a few KiB, and at cosign's default of 128MiB one of them can use up the operator's memory.
 func init() { os.Setenv("COSIGN_MAX_ATTACHMENT_SIZE", "32KiB") }
@@ -108,7 +117,7 @@ func (b *budget) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		return nil, fmt.Errorf("more than %d registry requests", maxRequests)
 	}
-	resp, err := remote.DefaultTransport.RoundTrip(r)
+	resp, err := transport.RoundTrip(r)
 	if err != nil {
 		return nil, err
 	}

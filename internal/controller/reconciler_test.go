@@ -571,6 +571,33 @@ func TestNewTarget(t *testing.T) {
 	}
 }
 
+// A target edit that lands in Conflict drops signedBy, which vouched for the old target only; going back checks it again.
+func TestRetargetIntoConflict(t *testing.T) {
+	g := newRig()
+	calls := g.trusting()
+	s := newSigner(t, "reconf", "good")
+	older := &v1alpha1.ImagePatch{ObjectMeta: metav1.ObjectMeta{Name: "reconf-a"}, Spec: v1alpha1.ImagePatchSpec{Source: dst("reconf-2"), Target: dst("reconf-a")}}
+	if err := k8s.Create(ctx, older); err != nil {
+		t.Fatal(err)
+	}
+	newPatch(t, "reconf-b", rolloutSpec(1))
+	wantSignedBy(t, g.step(t, "reconf-b"), s)
+	wantCalls(t, calls, "good")
+	retarget := func(target string) *v1alpha1.ImagePatch {
+		p := getPatch(t, "reconf-b")
+		p.Spec.Target = target
+		if err := k8s.Update(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		return g.step(t, "reconf-b")
+	}
+	p := retarget(dst("reconf-2")) // older's source
+	active(t, p, metav1.ConditionFalse, "Conflict")
+	wantSignedBy(t, p, nil)
+	active(t, retarget(dst("reconf-b")), metav1.ConditionTrue, "Activated")
+	wantCalls(t, calls, "good")
+}
+
 // A signer being deleted, held by a finalizer, no longer vouches, but still counts as a signer.
 func TestTerminatingSigner(t *testing.T) {
 	g := newRig()

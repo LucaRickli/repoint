@@ -443,23 +443,53 @@ func TestHostileManyReferrers(t *testing.T) {
 	}
 }
 
-// A referrers index over 4MiB is refused, though HTTP gzip makes it small on the wire, and the deadline holds.
-func TestHostileLargeIndex(t *testing.T) {
+// A response of 1 to 2MiB is refused within the deadline: a referrers index, small on the wire with HTTP gzip, or a .sig manifest.
+func TestHostileLargeResponse(t *testing.T) {
+	idx := index(10_000)
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
-	zw.Write(index(50_000))
+	zw.Write(idx)
 	zw.Close()
-	target, _ := hostile(t, map[string]http.HandlerFunc{referrersPath: func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", ociIndex)
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Write(gz.Bytes())
-	}})
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	start := time.Now()
-	err := Image(ctx, target, v1alpha1.TrustedSignerSpec{Key: otherKey(t)})
-	if el := time.Since(start); err == nil || !strings.Contains(err.Error(), "registry responses exceed") || el > 3*time.Second {
-		t.Fatalf("got %v after %s, want the index refused within the 2s deadline", err, el)
+	sig := manifest("application/vnd.dev.cosign.simplesigning.v1+json", 1, sha([]byte("x")),
+		`,"annotations":{"dev.cosignproject.cosign/signature":"AAAA","pad":"`+strings.Repeat("A", 3<<19)+`"}`)
+	for _, c := range []struct {
+		name string
+		size int
+		path string
+		h    http.HandlerFunc
+	}{
+		{"referrers index", len(idx), referrersPath, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", ociIndex)
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write(gz.Bytes())
+		}},
+		{".sig manifest", len(sig), sigTagPath, serve(ociManifest, sig)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.size <= 1<<20 || c.size >= 2<<20 {
+				t.Fatalf("response of %d bytes, want 1 to 2MiB", c.size)
+			}
+			target, _ := hostile(t, map[string]http.HandlerFunc{c.path: c.h})
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			err := Image(ctx, target, v1alpha1.TrustedSignerSpec{Key: otherKey(t)})
+			if el := time.Since(start); err == nil || !strings.Contains(err.Error(), "registry responses exceed") || el > 3*time.Second {
+				t.Fatalf("got %v after %s, want the response refused within the 2s deadline", err, el)
+			}
+		})
+	}
+}
+
+// Response headers are capped too: the body budget does not count them.
+func TestHostileLargeHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Pad", strings.Repeat("A", 100<<10))
+	}))
+	defer srv.Close()
+	err := Image(t.Context(), strings.TrimPrefix(srv.URL, "http://")+"/x"+zeroDigest, v1alpha1.TrustedSignerSpec{Key: otherKey(t)})
+	if err == nil || !strings.Contains(err.Error(), "headers exceeded") {
+		t.Fatalf("got %v, want the response headers refused", err)
 	}
 }
 

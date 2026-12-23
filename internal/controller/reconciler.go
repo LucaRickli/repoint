@@ -141,13 +141,16 @@ func (s *pass) run(ctx context.Context, blockedBy string) error {
 	return nil
 }
 
-// activate sets the Active condition; a new generation restarts the activation time and, unless paused, clears failedNamespaces.
-// signedBy survives other edits: it names the target it vouched for.
+// activate sets the Active condition; a new generation restarts the activation time, drops a signedBy for another target
+// and, unless paused, clears failedNamespaces. Other edits keep signedBy, which names the target it vouched for.
 func (s *pass) activate(ctx context.Context, blockedBy string) error {
 	p := s.p
 	if old := meta.FindStatusCondition(p.Status.Conditions, "Active"); old == nil || old.ObservedGeneration != p.Generation {
 		if !p.Spec.Paused {
 			p.Status.FailedNamespaces = nil
+		}
+		if by := p.Status.SignedBy; by != nil && by.Target != p.Spec.Target {
+			p.Status.SignedBy = nil // trust() does not run in Conflict
 		}
 		meta.RemoveStatusCondition(&p.Status.Conditions, "Active")
 	}
