@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -476,9 +477,8 @@ func TestPullError(t *testing.T) {
 	}
 }
 
-// replicaFailure creates a ReplicaSet with a template on image and writes the condition its controller records when a
-// Pod creation fails.
-func replicaFailure(t *testing.T, ns string, labels map[string]string, image string, status corev1.ConditionStatus, msg string) {
+// replicaFailure creates a ReplicaSet with a template on image and writes one condition, as its controller does.
+func replicaFailure(t *testing.T, ns string, labels map[string]string, image string, c appsv1.ReplicaSetCondition) {
 	t.Helper()
 	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns}, Spec: appsv1.ReplicaSetSpec{
 		Selector: &metav1.LabelSelector{MatchLabels: labels},
@@ -487,26 +487,37 @@ func replicaFailure(t *testing.T, ns string, labels map[string]string, image str
 	if err := k8s.Create(ctx, rs); err != nil {
 		t.Fatal(err)
 	}
-	rs.Status.Conditions = []appsv1.ReplicaSetCondition{{Type: appsv1.ReplicaSetReplicaFailure, Status: status, Reason: "FailedCreate", Message: msg, LastTransitionTime: metav1.Now()}}
+	rs.Status.Conditions = []appsv1.ReplicaSetCondition{c}
 	if err := k8s.Status().Update(ctx, rs); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// failedCreate is the condition a ReplicaSet controller records when it cannot create a Pod.
+func failedCreate(msg string, since time.Time) appsv1.ReplicaSetCondition {
+	return appsv1.ReplicaSetCondition{Type: appsv1.ReplicaSetReplicaFailure, Status: corev1.ConditionTrue, Reason: "FailedCreate", Message: msg, LastTransitionTime: metav1.NewTime(since)}
 }
 
 // Case 17: admission denies a ReplicaSet's swapped Pods, so no Pod exists and only the ReplicaSet's condition tells.
 func TestDeniedCreation(t *testing.T) {
 	g := newRig()
 	web := map[string]string{"app": "web"}
-	named, quiet, scope, other, notTrue := newNS(t, "deny-named"), newNS(t, "deny-quiet"), newNS(t, "deny-scope"), newNS(t, "deny-other"), newNS(t, "deny-false")
+	named, quiet, scope, other := newNS(t, "deny-named"), newNS(t, "deny-quiet"), newNS(t, "deny-scope"), newNS(t, "deny-other")
+	notTrue, deletion := newNS(t, "deny-false"), newNS(t, "deny-delete")
 	spec := rolloutSpec(1)
 	spec.PodLabels = web
 	p := newPatch(t, "deny", spec)
 	denial := `pods "web-x" is forbidden: image ` + p.Spec.Target + " is not allowed\n" + strings.Repeat("x", 600)
-	replicaFailure(t, named, web, src("deny"), corev1.ConditionTrue, denial)
-	replicaFailure(t, quiet, web, src("deny"), corev1.ConditionTrue, `pods "web-x" is forbidden: exceeded quota`)
-	replicaFailure(t, scope, map[string]string{"app": "db"}, src("deny"), corev1.ConditionTrue, denial)
-	replicaFailure(t, other, web, "example.com/other:1", corev1.ConditionTrue, denial)
-	replicaFailure(t, notTrue, web, src("deny"), corev1.ConditionFalse, denial)
+	replicaFailure(t, named, web, src("deny"), failedCreate(denial, time.Now()))
+	replicaFailure(t, quiet, web, src("deny"), failedCreate(`pods "web-x" is forbidden: exceeded quota`, time.Now()))
+	replicaFailure(t, scope, map[string]string{"app": "db"}, src("deny"), failedCreate(denial, time.Now()))
+	replicaFailure(t, other, web, "example.com/other:1", failedCreate(denial, time.Now()))
+	c := failedCreate(denial, time.Now())
+	c.Status = corev1.ConditionFalse
+	replicaFailure(t, notTrue, web, src("deny"), c)
+	c = failedCreate("unable to delete pods: Pods in this namespace may not be deleted", time.Now())
+	c.Reason = "FailedDelete" // the same condition type, for Pods it could not delete
+	replicaFailure(t, deletion, web, src("deny"), c)
 
 	p = g.step(t, "deny")
 	wantFailed(t, p, named)
@@ -518,17 +529,74 @@ func TestDeniedCreation(t *testing.T) {
 	wantFailed(t, g.step(t, "deny"), named, quiet) // the message does not name the target, so only after readyTimeout
 }
 
-// A paused patch still notices denied creations: they need no eviction.
-func TestDeniedCreationPaused(t *testing.T) {
+// A condition that began before the patch counts from activation, unless it names the target.
+func TestDeniedCreationBefore(t *testing.T) {
 	g := newRig()
-	ns := newNS(t, "deny-paused")
+	web := map[string]string{"app": "web"}
+	named, quiet := newNS(t, "before-named"), newNS(t, "before-quiet")
 	spec := rolloutSpec(1)
-	spec.Paused = true
-	p := newPatch(t, "deny-paused", spec)
-	g.step(t, "deny-paused")
-	replicaFailure(t, ns, map[string]string{"app": "web"}, src("deny-paused"), corev1.ConditionTrue, "image "+p.Spec.Target+" is not allowed")
-	g.off = 31 * time.Second // settled, so only the pause stops the rollout
-	wantFailed(t, g.step(t, "deny-paused"), ns)
+	spec.PodLabels = web
+	p := newPatch(t, "before", spec)
+	hourAgo := time.Now().Add(-time.Hour)
+	replicaFailure(t, named, web, src("before"), failedCreate("image "+p.Spec.Target+" is not allowed", hourAgo))
+	replicaFailure(t, quiet, web, src("before"), failedCreate(`pods "web-x" is forbidden: exceeded quota`, hourAgo))
+	wantFailed(t, g.step(t, "before"), named)
+	g.off = 5*time.Minute + time.Second
+	wantFailed(t, g.step(t, "before"), named, quiet)
+}
+
+// A paused or stalled patch still notices denied creations: they need no eviction.
+func TestDeniedCreationNoRollout(t *testing.T) {
+	for _, paused := range []bool{true, false} {
+		name := map[bool]string{true: "deny-paused", false: "deny-stalled"}[paused]
+		t.Run(name, func(t *testing.T) {
+			g := newRig()
+			ns := newNS(t, name)
+			spec := rolloutSpec(1)
+			spec.Paused = paused
+			newPatch(t, name, spec)
+			p := g.step(t, name)
+			if !paused { // a replacement came back unswapped a moment ago
+				meta.SetStatusCondition(&p.Status.Conditions, metav1.Condition{
+					Type: "Swapping", Status: metav1.ConditionFalse, Reason: "PolicyNotApplied", ObservedGeneration: p.Generation, LastTransitionTime: metav1.Now(),
+				})
+				if err := k8s.Status().Update(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			replicaFailure(t, ns, map[string]string{"app": "web"}, src(name), failedCreate("image "+p.Spec.Target+" is not allowed", time.Now()))
+			g.off = 31 * time.Second // settled, so only the pause or the stall stops the rollout
+			wantFailed(t, g.step(t, name), ns)
+		})
+	}
+}
+
+// unsyncedReplicaSets lists ReplicaSets like a cache that never syncs, as without list RBAC: it blocks until ctx ends.
+type unsyncedReplicaSets struct {
+	client.Client
+	t *testing.T
+}
+
+func (c unsyncedReplicaSets) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*appsv1.ReplicaSetList); !ok {
+		return c.Client.List(ctx, list, opts...)
+	}
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > requeue {
+		c.t.Error("ReplicaSets listed without a short deadline: the only worker would hang")
+	}
+	return context.DeadlineExceeded // where the wait would end
+}
+
+// ReplicaSets that cannot be listed cost only the scan: the rollout goes on.
+func TestReplicaSetsUnlisted(t *testing.T) {
+	g := newRig()
+	g.r.Client = unsyncedReplicaSets{k8s, t}
+	ns := newNS(t, "unlisted")
+	running(t, ns, "a", own("ReplicaSet", "unlisted-a"), nil, src("unlisted"))
+	newPatch(t, "unlisted", rolloutSpec(1))
+	g.step(t, "unlisted")
+	g.off = 31 * time.Second
+	wantInFlight(t, g.step(t, "unlisted"), ns+"/a")
 }
 
 // Case 16.

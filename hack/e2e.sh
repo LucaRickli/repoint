@@ -192,7 +192,6 @@ spec:
   target: $target
   namespaces: [e2e-deny]
   paused: true
-  rollout: {readyTimeout: 60s}
 EOF
 # Once admission swaps and then denies, a Pod the Deployment recreates is denied too.
 wait_for 120 "e2e-deny admission swaps and denies" denied e2e-deny registry.k8s.io/pause:3.7 "image $target is not allowed"

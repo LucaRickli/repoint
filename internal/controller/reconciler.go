@@ -172,8 +172,11 @@ func (s *pass) rollout(ctx context.Context) error {
 	})
 	var rss appsv1.ReplicaSetList
 	// shortcut: this caches every ReplicaSet with its template; strip the templates in a cache transform when memory matters.
-	if err := s.r.Client.List(ctx, &rss, client.UnsafeDisableDeepCopy); err != nil {
-		return err
+	lctx, cancel := context.WithTimeout(ctx, requeue) // the first List waits for the informer to sync, forever without list RBAC
+	err := s.r.Client.List(lctx, &rss, client.UnsafeDisableDeepCopy)
+	cancel()
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "listing ReplicaSets; denied Pod creations go unnoticed")
 	}
 	s.resolve(ctx, rss.Items)
 	cands := s.count(ctx)
@@ -477,8 +480,13 @@ func (s *pass) resolve(ctx context.Context, rss []appsv1.ReplicaSet) {
 			continue
 		}
 		for _, c := range rs.Status.Conditions {
-			if c.Type == appsv1.ReplicaSetReplicaFailure && c.Status == corev1.ConditionTrue &&
-				(strings.Contains(c.Message, s.p.Spec.Target) || s.now.Sub(c.LastTransitionTime.Time) >= timeout) {
+			// The condition is not refreshed while failures go on, so an older one counts from this version's activation.
+			since := c.LastTransitionTime.Time
+			if act := meta.FindStatusCondition(s.p.Status.Conditions, "Active").LastTransitionTime.Time; act.After(since) {
+				since = act
+			}
+			if c.Type == appsv1.ReplicaSetReplicaFailure && c.Status == corev1.ConditionTrue && c.Reason == "FailedCreate" &&
+				(strings.Contains(c.Message, s.p.Spec.Target) || s.now.Sub(since) >= timeout) {
 				reason := strings.Join(strings.Fields(fmt.Sprintf("ReplicaSet %s cannot create Pods: %s", rs.Name, c.Message)), " ")
 				if len(reason) > 500 {
 					reason = strings.ToValidUTF8(reason[:500], "")

@@ -101,7 +101,7 @@ spec:
               source:
                 description: |-
                   Source is the image to replace, matched as the exact string written in the Pod spec; a source with a tag and no
-                  digest also matches itself pinned to a digest (repo:tag@sha256:...), as signature add-ons rewrite it.
+                  digest also matches itself pinned to a digest (repo:tag@sha256:...).
                 pattern: ^\S+$
                 type: string
               target:

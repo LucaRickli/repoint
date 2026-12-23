@@ -42,7 +42,7 @@ type ImagePatch struct {
 // +kubebuilder:validation:XValidation:rule="!(self.target == self.source || (!self.source.contains('@') && self.source.lastIndexOf(':') > self.source.lastIndexOf('/') && self.target.startsWith(self.source + '@sha256:')))",message="the target must not match the source"
 type ImagePatchSpec struct {
 	// Source is the image to replace, matched as the exact string written in the Pod spec; a source with a tag and no
-	// digest also matches itself pinned to a digest (repo:tag@sha256:...), as signature add-ons rewrite it.
+	// digest also matches itself pinned to a digest (repo:tag@sha256:...).
 	// +kubebuilder:validation:Pattern=`^\S+$`
 	Source string `json:"source"`
 
