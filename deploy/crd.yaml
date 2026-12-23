@@ -99,8 +99,9 @@ spec:
                       rule: duration(self) > duration('0s')
                 type: object
               source:
-                description: Source is the image to replace, matched as the exact
-                  string written in the Pod spec.
+                description: |-
+                  Source is the image to replace, matched as the exact string written in the Pod spec; a source with a tag and no
+                  digest also matches itself pinned to a digest (repo:tag@sha256:...), as signature add-ons rewrite it.
                 pattern: ^\S+$
                 type: string
               target:
@@ -112,8 +113,10 @@ spec:
             - target
             type: object
             x-kubernetes-validations:
-            - message: source and target must differ
-              rule: self.source != self.target
+            - message: the target must not match the source
+              rule: '!(self.target == self.source || (!self.source.contains(''@'')
+                && self.source.lastIndexOf('':'') > self.source.lastIndexOf(''/'')
+                && self.target.startsWith(self.source + ''@sha256:'')))'
           status:
             properties:
               blocked:

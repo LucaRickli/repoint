@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end test on a throwaway kind cluster: a successful rollout behind a PDB, and a rollout whose target cannot be pulled.
+# End-to-end test on a throwaway kind cluster: a successful rollout behind a PDB, a rollout whose target cannot be pulled, and
+# Pod creations that admission denies.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -43,6 +44,13 @@ pods_all() {
 }
 
 patch_field() { [[ "$(k get imagepatch "$1" -o jsonpath="$2")" == "$3" ]]; }
+
+# denied NAMESPACE IMAGE TEXT: admission denies a Pod on IMAGE there with TEXT (a server-side dry run, so nothing is created).
+denied() {
+  local out
+  out="$(k -n "$1" run probe --image="$2" --restart=Never --dry-run=server 2>&1)" && return 1
+  [[ "$out" == *"$3"* ]]
+}
 
 # pods_annotated NAMESPACE PATCH VALUE: all three Pods carry repoint.rickli.dev/PATCH=VALUE.
 pods_annotated() {
@@ -139,6 +147,60 @@ spec:
 EOF
 wait_for 300 "e2e-fail namespace marked failed" patch_field e2e-fail '{.status.failedNamespaces[*].name}' e2e-fail
 wait_for 120 "e2e-fail Pods Ready on the source again" pods_all e2e-fail 2 registry.k8s.io/pause:3.8
+
+# Scenario 3: admission denies the target, so swapped Pods are never created; the patch is paused, so no eviction is the cause.
+k create namespace e2e-deny
+k apply -f - <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: e2e-deny}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers: [{name: pause, image: registry.k8s.io/pause:3.7}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: e2e-deny}
+spec:
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods]}
+  validations:
+    - expression: "!object.spec.containers.exists(c, c.image == '$target')"
+      message: "image $target is not allowed"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: e2e-deny}
+spec:
+  policyName: e2e-deny
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: e2e-deny}}
+EOF
+wait_for 120 "e2e-deny on the source image" pods_all e2e-deny 2 registry.k8s.io/pause:3.7
+k apply -f - <<EOF
+apiVersion: repoint.rickli.dev/v1alpha1
+kind: ImagePatch
+metadata: {name: e2e-deny}
+spec:
+  source: registry.k8s.io/pause:3.7
+  target: $target
+  namespaces: [e2e-deny]
+  paused: true
+  rollout: {readyTimeout: 60s}
+EOF
+# Once admission swaps and then denies, a Pod the Deployment recreates is denied too.
+wait_for 120 "e2e-deny admission swaps and denies" denied e2e-deny registry.k8s.io/pause:3.7 "image $target is not allowed"
+k -n e2e-deny delete pod "$(k -n e2e-deny get pods -o jsonpath='{.items[0].metadata.name}')"
+wait_for 120 "e2e-deny namespace marked failed" patch_field e2e-deny '{.status.failedNamespaces[*].name}' e2e-deny
+[[ "$(k get imagepatch e2e-deny -o jsonpath='{.status.failedNamespaces[0].reason}')" == "ReplicaSet web-"*"image $target is not allowed"* ]]
+echo "ok: e2e-deny reason names the ReplicaSet and the denial"
+wait_for 180 "e2e-deny Pods Ready on the source again" pods_all e2e-deny 2 registry.k8s.io/pause:3.7
 [[ "$(k -n repoint-system get pods -l app=repoint -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}')" == 0 ]]
 echo "ok: operator never restarted"
 echo "e2e passed"

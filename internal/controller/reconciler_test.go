@@ -2,6 +2,7 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -297,4 +298,32 @@ func TestConflicts(t *testing.T) {
 	}
 	active(t, g.step(t, "conf-2"), metav1.ConditionTrue, "Activated")
 	active(t, g.step(t, "conf-3"), metav1.ConditionTrue, "Activated")
+}
+
+// A tag source also matches its pinned form, in both directions and against targets.
+func TestConflictsPinned(t *testing.T) {
+	g := newRig()
+	mk := func(name, source, target string) {
+		p := &v1alpha1.ImagePatch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.ImagePatchSpec{Source: source, Target: target}}
+		if err := k8s.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pin := "@sha256:" + strings.Repeat("1", 64)
+	// Names sort in creation order, as in TestConflicts.
+	mk("pin-1", "example.com/pin-a:1", dst("pin-1"))
+	mk("pin-2", "example.com/pin-a:1"+pin, dst("pin-2")) // pin-1's source pinned
+	mk("pin-3", "example.com/pin-b:1"+pin, dst("pin-3"))
+	mk("pin-4", "example.com/pin-b:1", dst("pin-4")) // pin-3's source with the digest dropped
+	mk("pin-5", "example.com/pin-c:1", dst("pin-5"))
+	mk("pin-6", src("pin-6"), "example.com/pin-c:1"+pin) // targets pin-5's source pinned
+	mk("pin-7", src("pin-7"), "example.com/pin-d:1"+pin)
+	mk("pin-8", "example.com/pin-d:1", dst("pin-8")) // its source pinned is pin-7's target
+
+	for _, name := range []string{"pin-1", "pin-3", "pin-5", "pin-7"} {
+		active(t, g.step(t, name), metav1.ConditionTrue, "Activated")
+	}
+	for _, name := range []string{"pin-2", "pin-4", "pin-6", "pin-8"} {
+		active(t, g.step(t, name), metav1.ConditionFalse, "Conflict")
+	}
 }

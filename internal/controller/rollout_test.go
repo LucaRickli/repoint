@@ -476,6 +476,61 @@ func TestPullError(t *testing.T) {
 	}
 }
 
+// replicaFailure creates a ReplicaSet with a template on image and writes the condition its controller records when a
+// Pod creation fails.
+func replicaFailure(t *testing.T, ns string, labels map[string]string, image string, status corev1.ConditionStatus, msg string) {
+	t.Helper()
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns}, Spec: appsv1.ReplicaSetSpec{
+		Selector: &metav1.LabelSelector{MatchLabels: labels},
+		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: image}}}},
+	}}
+	if err := k8s.Create(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	rs.Status.Conditions = []appsv1.ReplicaSetCondition{{Type: appsv1.ReplicaSetReplicaFailure, Status: status, Reason: "FailedCreate", Message: msg, LastTransitionTime: metav1.Now()}}
+	if err := k8s.Status().Update(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Case 17: admission denies a ReplicaSet's swapped Pods, so no Pod exists and only the ReplicaSet's condition tells.
+func TestDeniedCreation(t *testing.T) {
+	g := newRig()
+	web := map[string]string{"app": "web"}
+	named, quiet, scope, other, notTrue := newNS(t, "deny-named"), newNS(t, "deny-quiet"), newNS(t, "deny-scope"), newNS(t, "deny-other"), newNS(t, "deny-false")
+	spec := rolloutSpec(1)
+	spec.PodLabels = web
+	p := newPatch(t, "deny", spec)
+	denial := `pods "web-x" is forbidden: image ` + p.Spec.Target + " is not allowed\n" + strings.Repeat("x", 600)
+	replicaFailure(t, named, web, src("deny"), corev1.ConditionTrue, denial)
+	replicaFailure(t, quiet, web, src("deny"), corev1.ConditionTrue, `pods "web-x" is forbidden: exceeded quota`)
+	replicaFailure(t, scope, map[string]string{"app": "db"}, src("deny"), corev1.ConditionTrue, denial)
+	replicaFailure(t, other, web, "example.com/other:1", corev1.ConditionTrue, denial)
+	replicaFailure(t, notTrue, web, src("deny"), corev1.ConditionFalse, denial)
+
+	p = g.step(t, "deny")
+	wantFailed(t, p, named)
+	if r := p.Status.FailedNamespaces[0].Reason; !strings.HasPrefix(r, "ReplicaSet web cannot create Pods: ") || !strings.Contains(r, p.Spec.Target) ||
+		strings.Contains(r, "\n") || len(r) > 500 {
+		t.Errorf("reason %q, want one line of at most 500 bytes naming the ReplicaSet and the target", r)
+	}
+	g.off = 5*time.Minute + time.Second
+	wantFailed(t, g.step(t, "deny"), named, quiet) // the message does not name the target, so only after readyTimeout
+}
+
+// A paused patch still notices denied creations: they need no eviction.
+func TestDeniedCreationPaused(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "deny-paused")
+	spec := rolloutSpec(1)
+	spec.Paused = true
+	p := newPatch(t, "deny-paused", spec)
+	g.step(t, "deny-paused")
+	replicaFailure(t, ns, map[string]string{"app": "web"}, src("deny-paused"), corev1.ConditionTrue, "image "+p.Spec.Target+" is not allowed")
+	g.off = 31 * time.Second // settled, so only the pause stops the rollout
+	wantFailed(t, g.step(t, "deny-paused"), ns)
+}
+
 // Case 16.
 func TestPaused(t *testing.T) {
 	g := newRig()

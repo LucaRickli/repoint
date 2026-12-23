@@ -15,7 +15,8 @@ spec:
   # A broken policy or ImagePatch must never block Pod creation.
   failurePolicy: Ignore
   reinvocationPolicy: IfNeeded
-  # The match rule; internal/controller/match.go is the same rule in Go.
+  # The match rule; internal/controller/match.go is the same rule in Go. An image matches the source when it equals it, or when the
+  # source has a tag (a colon after the last slash) and no digest and the image is the source pinned to a digest.
   matchConditions:
     - name: active
       expression: >-
@@ -31,8 +32,8 @@ spec:
         params.spec.podLabels.all(k, has(object.metadata.labels) && k in object.metadata.labels && object.metadata.labels[k] == params.spec.podLabels[k])
     - name: image
       expression: >-
-        object.spec.containers.exists(c, c.image == params.spec.source) ||
-        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, c.image == params.spec.source))
+        object.spec.containers.exists(c, (c.image == params.spec.source || (!params.spec.source.contains('@') && params.spec.source.lastIndexOf(':') > params.spec.source.lastIndexOf('/') && c.image.startsWith(params.spec.source + '@sha256:')))) ||
+        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, (c.image == params.spec.source || (!params.spec.source.contains('@') && params.spec.source.lastIndexOf(':') > params.spec.source.lastIndexOf('/') && c.image.startsWith(params.spec.source + '@sha256:')))))
   mutations:
     - patchType: ApplyConfiguration
       applyConfiguration:
@@ -42,9 +43,9 @@ spec:
               annotations: {'repoint.rickli.dev/' + params.metadata.name: params.spec.source}
             },
             spec: Object.spec{
-              containers: object.spec.containers.map(c, c.image == params.spec.source,
+              containers: object.spec.containers.map(c, (c.image == params.spec.source || (!params.spec.source.contains('@') && params.spec.source.lastIndexOf(':') > params.spec.source.lastIndexOf('/') && c.image.startsWith(params.spec.source + '@sha256:'))),
                 Object.spec.containers{name: c.name, image: params.spec.target}),
-              ?initContainers: has(object.spec.initContainers) ? optional.of(object.spec.initContainers.map(c, c.image == params.spec.source,
+              ?initContainers: has(object.spec.initContainers) ? optional.of(object.spec.initContainers.map(c, (c.image == params.spec.source || (!params.spec.source.contains('@') && params.spec.source.lastIndexOf(':') > params.spec.source.lastIndexOf('/') && c.image.startsWith(params.spec.source + '@sha256:'))),
                 Object.spec.initContainers{name: c.name, image: params.spec.target})) : optional.none()
             }
           }

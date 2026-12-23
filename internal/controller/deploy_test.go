@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -104,7 +105,7 @@ func dst(name string) string { return "registry.example.com/" + name + digest }
 
 func newPatch(t *testing.T, name string, spec v1alpha1.ImagePatchSpec) *v1alpha1.ImagePatch {
 	t.Helper()
-	spec.Source, spec.Target = src(name), dst(name)
+	spec.Source, spec.Target = cmp.Or(spec.Source, src(name)), dst(name)
 	p := &v1alpha1.ImagePatch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}
 	if err := k8s.Create(ctx, p); err != nil {
 		t.Fatal(err)
@@ -282,22 +283,28 @@ func TestCRDRejects(t *testing.T) {
 		path   []string
 		value  any
 		reject string // part of the expected error, empty when the object is valid
+		source string // spec.source when not src("crd")
 	}
 	rows := []row{
-		{"control: valid, name of 63", []string{"metadata", "name"}, strings.Repeat("a", 63), ""},
-		{"target without digest", []string{"spec", "target"}, "registry.example.com/x:1", "spec.target"},
-		{"target with trailing newline", []string{"spec", "target"}, dst("crd") + "\n", "spec.target"},
-		{"target with trailing space", []string{"spec", "target"}, dst("crd") + " ", "spec.target"},
-		{"target with leading no-break space", []string{"spec", "target"}, "\u00a0" + dst("crd"), "spec.target"},
-		{"source equals target", []string{"spec", "source"}, dst("crd"), "source and target must differ"},
-		{"name longer than 63", []string{"metadata", "name"}, strings.Repeat("a", 64), "at most 63 characters"},
-		{"maxConcurrent 0", []string{"spec", "rollout", "maxConcurrent"}, int64(0), "spec.rollout.maxConcurrent"},
-		{"readyTimeout banana", []string{"spec", "rollout", "readyTimeout"}, "banana", "spec.rollout.readyTimeout"},
-		{"readyTimeout 1d", []string{"spec", "rollout", "readyTimeout"}, "1d", "spec.rollout.readyTimeout"},
-		{"readyTimeout 0s", []string{"spec", "rollout", "readyTimeout"}, "0s", "spec.rollout.readyTimeout"},
+		{name: "control: valid, name of 63", path: []string{"metadata", "name"}, value: strings.Repeat("a", 63)},
+		{name: "target without digest", path: []string{"spec", "target"}, value: "registry.example.com/x:1", reject: "spec.target"},
+		{name: "target with trailing newline", path: []string{"spec", "target"}, value: dst("crd") + "\n", reject: "spec.target"},
+		{name: "target with trailing space", path: []string{"spec", "target"}, value: dst("crd") + " ", reject: "spec.target"},
+		{name: "target with leading no-break space", path: []string{"spec", "target"}, value: "\u00a0" + dst("crd"), reject: "spec.target"},
+		{name: "source equals target", path: []string{"spec", "source"}, value: dst("crd"), reject: "the target must not match the source"},
+		{name: "target is the source pinned", path: []string{"spec", "target"}, value: src("crd") + digest, reject: "the target must not match the source"},
+		{name: "target is the source pinned, port registry", path: []string{"spec", "target"}, value: "localhost:5000/crd:1" + digest, source: "localhost:5000/crd:1", reject: "the target must not match the source"},
+		{name: "control: target is a bare source's digest", path: []string{"spec", "target"}, value: "example.com/crd" + digest, source: "example.com/crd"},
+		{name: "control: target is a port registry source's digest", path: []string{"spec", "target"}, value: "localhost:5000/crd" + digest, source: "localhost:5000/crd"},
+		{name: "control: target is another tag pinned", path: []string{"spec", "target"}, value: "example.com/crd:2" + digest},
+		{name: "name longer than 63", path: []string{"metadata", "name"}, value: strings.Repeat("a", 64), reject: "at most 63 characters"},
+		{name: "maxConcurrent 0", path: []string{"spec", "rollout", "maxConcurrent"}, value: int64(0), reject: "spec.rollout.maxConcurrent"},
+		{name: "readyTimeout banana", path: []string{"spec", "rollout", "readyTimeout"}, value: "banana", reject: "spec.rollout.readyTimeout"},
+		{name: "readyTimeout 1d", path: []string{"spec", "rollout", "readyTimeout"}, value: "1d", reject: "spec.rollout.readyTimeout"},
+		{name: "readyTimeout 0s", path: []string{"spec", "rollout", "readyTimeout"}, value: "0s", reject: "spec.rollout.readyTimeout"},
 	}
 	for _, ns := range ExcludedNamespaces {
-		rows = append(rows, row{"excluded namespace " + ns, []string{"spec", "namespaces"}, []any{"team-a", ns}, "spec.namespaces"})
+		rows = append(rows, row{name: "excluded namespace " + ns, path: []string{"spec", "namespaces"}, value: []any{"team-a", ns}, reject: "spec.namespaces"})
 	}
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
@@ -306,7 +313,7 @@ func TestCRDRejects(t *testing.T) {
 				"apiVersion": "repoint.rickli.dev/v1alpha1",
 				"kind":       "ImagePatch",
 				"metadata":   map[string]any{"name": "crd"},
-				"spec":       map[string]any{"source": src("crd"), "target": dst("crd")},
+				"spec":       map[string]any{"source": cmp.Or(tc.source, src("crd")), "target": dst("crd")},
 			}}
 			if err := unstructured.SetNestedField(p.Object, tc.value, tc.path...); err != nil {
 				t.Fatal(err)

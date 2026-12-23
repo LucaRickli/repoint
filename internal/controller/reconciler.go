@@ -42,7 +42,7 @@ var ownerAPIVersion = map[string]string{"ReplicaSet": "apps/v1", "StatefulSet": 
 var pullErrors = []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName", "SignatureValidationFailed"} // the last is a runtime signature policy refusing the image
 
 type Reconciler struct {
-	Client   client.Client // cached: Pods
+	Client   client.Client // cached: Pods, ReplicaSets
 	Reader   client.Reader // live: ImagePatches, owners, evicted Pods
 	Recorder events.EventRecorder
 	Now      func() time.Time
@@ -97,7 +97,8 @@ func blocker(all []v1alpha1.ImagePatch, p *v1alpha1.ImagePatch) string {
 	for i, q := range sorted {
 		by := ""
 		for _, a := range active {
-			if a.Spec.Source == q.Spec.Source || a.Spec.Source == q.Spec.Target || a.Spec.Target == q.Spec.Source {
+			if matchesSource(a.Spec.Source, q.Spec.Source) || matchesSource(q.Spec.Source, a.Spec.Source) ||
+				matchesSource(q.Spec.Target, a.Spec.Source) || matchesSource(a.Spec.Target, q.Spec.Source) {
 				by = a.Name
 				break
 			}
@@ -169,7 +170,12 @@ func (s *pass) rollout(ctx context.Context) error {
 	sort.Slice(s.pods, func(i, j int) bool {
 		return s.pods[i].Namespace+"/"+s.pods[i].Name < s.pods[j].Namespace+"/"+s.pods[j].Name
 	})
-	s.resolve(ctx)
+	var rss appsv1.ReplicaSetList
+	// shortcut: this caches every ReplicaSet with its template; strip the templates in a cache transform when memory matters.
+	if err := s.r.Client.List(ctx, &rss, client.UnsafeDisableDeepCopy); err != nil {
+		return err
+	}
+	s.resolve(ctx, rss.Items)
 	cands := s.count(ctx)
 	act := meta.FindStatusCondition(s.p.Status.Conditions, "Active").LastTransitionTime.Time
 	if s.p.Spec.Paused || s.now.Sub(act) < settleTime {
@@ -437,8 +443,8 @@ func (s *pass) evict(ctx context.Context, cands []*corev1.Pod) error {
 	return nil
 }
 
-// resolve settles the in-flight records and looks for pull errors.
-func (s *pass) resolve(ctx context.Context) {
+// resolve settles the in-flight records and looks for pull errors and for Pod creations that admission denied.
+func (s *pass) resolve(ctx context.Context, rss []appsv1.ReplicaSet) {
 	var keep []v1alpha1.InFlightEviction
 	for i := range s.p.Status.InFlight {
 		rec := &s.p.Status.InFlight[i]
@@ -459,6 +465,25 @@ func (s *pass) resolve(ctx context.Context) {
 			// Only a container that never ran: a registry blip on a patched Pod that once ran says nothing about the target.
 			if w := cs.State.Waiting; w != nil && slices.Contains(pullErrors, w.Reason) && cs.RestartCount == 0 && cs.LastTerminationState.Terminated == nil {
 				s.fail(pod.Namespace, pod.Name, fmt.Sprintf("container %s waits on %s", cs.Name, w.Reason))
+			}
+		}
+	}
+
+	// A denied creation leaves no Pod, only the ReplicaSet's ReplicaFailure; a message that names the target is certain at once.
+	for i := range rss {
+		rs := &rss[i]
+		template := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: rs.Namespace, Labels: rs.Spec.Template.Labels}, Spec: rs.Spec.Template.Spec}
+		if s.failed(rs.Namespace) || !Matches(s.p, template) {
+			continue
+		}
+		for _, c := range rs.Status.Conditions {
+			if c.Type == appsv1.ReplicaSetReplicaFailure && c.Status == corev1.ConditionTrue &&
+				(strings.Contains(c.Message, s.p.Spec.Target) || s.now.Sub(c.LastTransitionTime.Time) >= timeout) {
+				reason := strings.Join(strings.Fields(fmt.Sprintf("ReplicaSet %s cannot create Pods: %s", rs.Name, c.Message)), " ")
+				if len(reason) > 500 {
+					reason = strings.ToValidUTF8(reason[:500], "")
+				}
+				s.fail(rs.Namespace, "", reason) // no Pod exists
 			}
 		}
 	}

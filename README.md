@@ -9,7 +9,7 @@ You have a patched image (from [Copa](https://github.com/project-copacetic/copac
 - **Declare.** An `ImagePatch` names the source image, the target image by digest, the scope and the rollout pace.
 - **New Pods.** One static `MutatingAdmissionPolicy` takes the `ImagePatch` objects as parameters and swaps the image when a Pod is created. There is no webhook server and no certificate to run.
 - **Running Pods.** The operator evicts Pods that still run the source image, a few at a time, through the Eviction API, so PodDisruptionBudgets are enforced by the API server. Their owners recreate them and the policy swaps the image.
-- **Failure.** If a replacement is not ready within `readyTimeout` of being created, or a swapped Pod cannot pull the target, the patch is switched off for that namespace. For the next ten minutes, swapped Pods there that are not Ready are deleted, so they come back on the original image. Other namespaces carry on.
+- **Failure.** If a replacement is not ready within `readyTimeout` of being created, a swapped Pod cannot pull the target, or admission denies the swapped Pods of a Deployment, the patch is switched off for that namespace. For the next ten minutes, swapped Pods there that are not Ready are deleted, so they come back on the original image. Other namespaces carry on.
 - **Record.** Every swapped Pod carries the annotation `repoint.rickli.dev/<patch name>` with its original image. Progress is in the `ImagePatch` status.
 
 The operator never writes an image itself. It can evict and delete Pods and write `ImagePatch` status; nothing else.
@@ -34,7 +34,7 @@ kind: ImagePatch
 metadata:
   name: nginx-cve-2026-0001
 spec:
-  # The exact string written in the Pod specs.
+  # The image as written in the Pod specs. A tag also matches its digest-pinned form.
   source: docker.io/library/nginx:1.27.3
   # Always by digest, and an image index that covers every node platform.
   target: registry.example.com/patched/nginx@sha256:5f3c8e0b6d1a4c7e9b2f0a1d3c5e7f9a1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a
@@ -59,7 +59,7 @@ spec:
 | `patched` | Pods running the target. |
 | `blocked` | Pods whose eviction was refused, usually by a PodDisruptionBudget. |
 | `skipped` | Matching Pods that are never evicted (see Limits). |
-| `failedNamespaces` | Namespaces where the patch is switched off, with the Pod and reason. |
+| `failedNamespaces` | Namespaces where the patch is switched off, with the reason and, where one exists, the Pod. |
 | `inFlight` | Evictions waiting for their replacement. |
 
 Editing the spec switches the patch off until the operator has checked the new version. Unless the patch is paused, an edit also clears `failedNamespaces`. So pause to investigate a failure, and unpause to retry once the cause is fixed.
@@ -78,7 +78,7 @@ A target that such a policy rejects is not refused up front. See "If an admissio
 ## Limits
 
 - **The source is matched as an exact string.** `nginx:1.27.3` and `docker.io/library/nginx:1.27.3` are different sources and need two `ImagePatch` objects. A tenant can avoid a patch by spelling the image differently: repoint remediates, it does not enforce.
-- **The string is the one in the Pod, not the one in your manifest.** Admission add-ons that pin tags to digests, as Kyverno and Sigstore's policy-controller do by default, turn `nginx:1.27.3` into `nginx:1.27.3@sha256:…` in Pods and in workload templates. A patch whose source is the tag then matches nothing and reports nothing. Copy the source from a running Pod.
+- **A tag also matches its pinned form.** Admission add-ons that pin tags to digests, as Kyverno and Sigstore's policy-controller do by default, turn `nginx:1.27.3` into `nginx:1.27.3@sha256:…` in Pods and in workload templates. A source with a tag matches both. A source without a tag, such as `nginx`, and a source with a digest match only that exact string.
 - **A source is a name, not an image content.** repoint cannot tell which image a tag points at. Use it for version tags that are never re-pushed, such as `nginx:1.27.3`, which is what GitOps setups normally deploy: when the chart moves to a fixed version, the patch stops matching by itself. Do not use it for moving tags such as `latest` or `1.27`: if the tag is re-pushed with the fix, the patch keeps swapping to the older patched image until you delete the `ImagePatch`. A source that includes a digest is exact, and stops matching once the tag points elsewhere.
 - **Only Pods of ReplicaSets, StatefulSets, DaemonSets and ReplicationControllers are evicted.** Bare Pods, Job Pods and Pods owned by anything else (Tekton, Argo Workflows, operators' own kinds) are swapped when they are created but never evicted, because nothing would recreate them.
 - **Staged upgrades are left alone.** A StatefulSet Pod is not evicted while its StatefulSet holds back a template change, and Pods of `OnDelete` DaemonSets are never evicted, because evicting them would deploy that change. A DaemonSet with misscheduled Pods is not evicted either, because those Pods would not come back.
@@ -88,7 +88,8 @@ A target that such a policy rejects is not refused up front. See "If an admissio
 - **A Pod whose PodDisruptionBudget never allows a disruption is not rolled.**
 - **The target must be pullable everywhere in scope.** repoint does not add pull secrets. A namespace that cannot pull the target is switched off for the patch.
 - **The target must cover every node platform.** A single-architecture digest breaks Pods on other architectures.
-- **If an admission policy rejects the target** (a registry allowlist, a signature check), the swapped Pods cannot be created. repoint only notices where it evicted a Pod itself, and switches that namespace off after `readyTimeout`. Pods created for any other reason, such as a scale-up, a new revision or a node drain, stay rejected until you delete the `ImagePatch` or narrow its scope, and its status does not show it: look for `FailedCreate` events on the workload. Try a new target in one namespace first.
+- **If an admission policy rejects the target** (a registry allowlist, a signature check), the swapped Pods cannot be created. For ReplicaSets, and so for Deployments, repoint reads the failure the ReplicaSet records and switches the namespace off: at once when the message names the target, as Kyverno's and policy-controller's do, otherwise after `readyTimeout`. Any other creation failure of a matching ReplicaSet that lasts `readyTimeout`, such as an exhausted quota, switches the namespace off as well. After fixing the cause, let the workload get its Pods back before you retry.
+- **StatefulSets, DaemonSets and Jobs record no such failure.** If admission rejects their swapped Pods, repoint only notices where it evicted a Pod itself. Pods they create for any other reason stay rejected until you delete the `ImagePatch` or narrow its scope: look for `FailedCreate` events on the workload.
 - **Write access to `ImagePatch` is as powerful as cluster-admin**: it chooses the image that workloads run, within what your admission and runtime policies allow. Limit which tenants a patch reaches with `namespaces`, not `podLabels`, since tenants set their own labels.
 - **Ephemeral containers** are not swapped.
 
