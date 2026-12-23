@@ -1,7 +1,11 @@
 package controller
 
 import (
+	"context"
+	"errors"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -297,4 +301,215 @@ func TestConflicts(t *testing.T) {
 	}
 	active(t, g.step(t, "conf-2"), metav1.ConditionTrue, "Activated")
 	active(t, g.step(t, "conf-3"), metav1.ConditionTrue, "Activated")
+}
+
+// trusting stubs Verify: keys starting with "good" verify any target; each call's key is recorded.
+func (g *rig) trusting() *[]string {
+	calls := []string{}
+	g.r.Verify = func(_ context.Context, _ string, s v1alpha1.TrustedSignerSpec) error {
+		calls = append(calls, s.Key)
+		if strings.HasPrefix(s.Key, "good") {
+			return nil
+		}
+		return errors.New("no signature\nby " + s.Key)
+	}
+	return &calls
+}
+
+func wantCalls(t *testing.T, calls *[]string, want ...string) {
+	t.Helper()
+	if !slices.Equal(*calls, want) {
+		t.Fatalf("verified with %q, want %q", *calls, want)
+	}
+	*calls = (*calls)[:0]
+}
+
+// newSigner creates a key signer; the stub decides by key alone, so it need not be PEM.
+func newSigner(t *testing.T, name, key string) *v1alpha1.TrustedSigner {
+	t.Helper()
+	s := &v1alpha1.TrustedSigner{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.TrustedSignerSpec{Key: key}}
+	if err := k8s.Create(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { // signers are cluster-wide: one left behind would make every later test verify
+		if err := client.IgnoreNotFound(k8s.Delete(ctx, &v1alpha1.TrustedSigner{ObjectMeta: metav1.ObjectMeta{Name: name}})); err != nil {
+			t.Error(err)
+		}
+	})
+	return s
+}
+
+func wantSignedBy(t *testing.T, p *v1alpha1.ImagePatch, s *v1alpha1.TrustedSigner) {
+	t.Helper()
+	var want *v1alpha1.SignedBy
+	if s != nil {
+		want = &v1alpha1.SignedBy{Name: s.Name, UID: s.UID, Generation: s.Generation}
+	}
+	if got := p.Status.SignedBy; !reflect.DeepEqual(got, want) {
+		t.Fatalf("signedBy %+v, want %+v", got, want)
+	}
+}
+
+// Verification happens with a TrustedSigner only, and again only when the target or the vouching signer changes.
+func TestTrust(t *testing.T) {
+	g := newRig()
+	calls := g.trusting()
+	newPatch(t, "trust", rolloutSpec(1))
+	p := g.step(t, "trust")
+	active(t, p, metav1.ConditionTrue, "Activated")
+	wantCalls(t, calls)
+
+	a := newSigner(t, "trust-a", "bad")
+	b := newSigner(t, "trust-b", "good")
+	p = g.step(t, "trust")
+	wantCalls(t, calls, "bad", "good")
+	active(t, p, metav1.ConditionTrue, "Activated")
+	wantSignedBy(t, p, b)
+	g.step(t, "trust")
+	wantCalls(t, calls)
+
+	// Recreated under the same name, at the same generation.
+	if err := k8s.Delete(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	b = newSigner(t, "trust-b", "good-2")
+	p = g.step(t, "trust")
+	wantCalls(t, calls, "bad", "good-2")
+	wantSignedBy(t, p, b)
+
+	// Edited.
+	b.Spec.Key = "good-3"
+	if err := k8s.Update(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	p = g.step(t, "trust")
+	wantCalls(t, calls, "bad", "good-3")
+	wantSignedBy(t, p, b)
+
+	// A new target.
+	p.Spec.Target = dst("trust-2")
+	if err := k8s.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	p = g.step(t, "trust")
+	wantCalls(t, calls, "bad", "good-3")
+	active(t, p, metav1.ConditionTrue, "Activated")
+	wantSignedBy(t, p, b)
+
+	// Deleted.
+	if err := k8s.Delete(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	p = g.step(t, "trust")
+	wantCalls(t, calls, "bad")
+	active(t, p, metav1.ConditionFalse, "Untrusted")
+	wantSignedBy(t, p, nil)
+
+	// All deleted while one vouches: verification is off.
+	c := newSigner(t, "trust-c", "good-c")
+	g.off = 61 * time.Second
+	wantSignedBy(t, g.step(t, "trust"), c)
+	wantCalls(t, calls, "bad", "good-c")
+	for _, s := range []*v1alpha1.TrustedSigner{a, c} {
+		if err := k8s.Delete(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p = g.step(t, "trust")
+	wantCalls(t, calls)
+	active(t, p, metav1.ConditionTrue, "Activated")
+	wantSignedBy(t, p, nil)
+}
+
+// An untrusted patch is not swapped and not rolled, and gives up its evictions in flight.
+func TestUntrusted(t *testing.T) {
+	g := newRig()
+	g.trusting()
+	ns := newNS(t, "untrusted")
+	running(t, ns, "a", own("ReplicaSet", "untrusted-a"), nil, src("untrusted"))
+	running(t, ns, "b", own("ReplicaSet", "untrusted-b"), nil, src("untrusted"))
+	newPatch(t, "untrusted", rolloutSpec(1))
+	g.step(t, "untrusted")
+	g.off = 31 * time.Second
+	wantInFlight(t, g.step(t, "untrusted"), ns+"/a")
+
+	newSigner(t, "untrusted", "bad "+strings.Repeat("x", 2000))
+	p := g.step(t, "untrusted")
+	c := active(t, p, metav1.ConditionFalse, "Untrusted")
+	if !strings.HasPrefix(c.Message, "untrusted: no signature by bad xxx") || strings.Contains(c.Message, "\n") || len(c.Message) > 1000 {
+		t.Errorf("message %q, want one line of at most 1000 bytes", c.Message)
+	}
+	wantInFlight(t, p)
+	if meta.FindStatusCondition(p.Status.Conditions, "Swapping") != nil {
+		t.Errorf("conditions %+v, want no Swapping", p.Status.Conditions)
+	}
+	if e := g.events(); !strings.Contains(e, "Untrusted") {
+		t.Errorf("events %q lack Untrusted", e)
+	}
+
+	g.off += 2 * time.Minute
+	g.step(t, "untrusted")
+	if terminating(t, ns, "b") {
+		t.Fatal("evicted while untrusted")
+	}
+	settle(t)
+	if got := admit(t, mkPod(ns, "", own("ReplicaSet", "untrusted-new"), nil, src("untrusted"))); images(got)[0] != src("untrusted") {
+		t.Errorf("new Pod swapped to %v while untrusted", images(got))
+	}
+}
+
+// A failed verification is retried after a minute, at once for a new generation, and never keeps a patch active.
+func TestUntrustedRetry(t *testing.T) {
+	g := newRig()
+	calls := g.trusting()
+	s := newSigner(t, "retry", "bad")
+	newPatch(t, "retry", rolloutSpec(1))
+	active(t, g.step(t, "retry"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls, "bad")
+	g.off = 50 * time.Second
+	active(t, g.step(t, "retry"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls)
+	g.off = 61 * time.Second
+	active(t, g.step(t, "retry"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls, "bad")
+
+	p := getPatch(t, "retry")
+	p.Spec.Rollout.MaxConcurrent = 2
+	if err := k8s.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	active(t, g.step(t, "retry"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls, "bad")
+
+	// Without a signer the patch is active, and one added within the minute is checked at once.
+	if err := k8s.Delete(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	active(t, g.step(t, "retry"), metav1.ConditionTrue, "Activated")
+	newSigner(t, "retry", "bad")
+	active(t, g.step(t, "retry"), metav1.ConditionFalse, "Untrusted")
+	wantCalls(t, calls, "bad")
+}
+
+// failingSigners cannot list TrustedSigners, as a cache that never synced.
+type failingSigners struct{ client.Client }
+
+func (c failingSigners) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1alpha1.TrustedSignerList); ok {
+		return errors.New("timed out waiting for cache to be synced")
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// A failed read of the TrustedSigners fails the reconcile: it never counts as no signer.
+func TestSignerListError(t *testing.T) {
+	g := newRig()
+	g.r.Client = failingSigners{k8s}
+	newPatch(t, "listerr", rolloutSpec(1))
+	if _, err := g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "listerr"}}); err == nil {
+		t.Fatal("reconciled without reading the TrustedSigners")
+	}
+	if c := meta.FindStatusCondition(getPatch(t, "listerr").Status.Conditions, "Active"); c != nil {
+		t.Fatalf("Active condition %+v, want none", c)
+	}
 }

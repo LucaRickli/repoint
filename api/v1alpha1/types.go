@@ -1,4 +1,4 @@
-// Package v1alpha1 contains the ImagePatch API.
+// Package v1alpha1 contains the ImagePatch and TrustedSigner API.
 // +kubebuilder:object:generate=true
 // +groupName=repoint.rickli.dev
 package v1alpha1
@@ -13,7 +13,7 @@ import (
 var (
 	GroupVersion  = schema.GroupVersion{Group: "repoint.rickli.dev", Version: "v1alpha1"}
 	SchemeBuilder = runtime.NewSchemeBuilder(func(s *runtime.Scheme) error {
-		s.AddKnownTypes(GroupVersion, &ImagePatch{}, &ImagePatchList{})
+		s.AddKnownTypes(GroupVersion, &ImagePatch{}, &ImagePatchList{}, &TrustedSigner{}, &TrustedSignerList{})
 		metav1.AddToGroupVersion(s, GroupVersion)
 		return nil
 	})
@@ -25,6 +25,7 @@ var (
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Active",type=string,JSONPath=`.status.conditions[?(@.type=="Active")].status`
+// +kubebuilder:printcolumn:name="Signer",type=string,JSONPath=`.status.signedBy.name`
 // +kubebuilder:printcolumn:name="Matching",type=integer,JSONPath=`.status.matching`
 // +kubebuilder:printcolumn:name="Patched",type=integer,JSONPath=`.status.patched`
 // +kubebuilder:printcolumn:name="Blocked",type=integer,JSONPath=`.status.blocked`
@@ -84,7 +85,7 @@ type Rollout struct {
 }
 
 type ImagePatchStatus struct {
-	// Conditions: Active (reason Activated or Conflict), each with observedGeneration.
+	// Conditions: Active (reason Activated, Conflict or Untrusted), each with observedGeneration.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -103,6 +104,10 @@ type ImagePatchStatus struct {
 	// LastNamespace is the round-robin pointer of the rollout.
 	// +optional
 	LastNamespace string `json:"lastNamespace,omitempty"`
+
+	// SignedBy is the TrustedSigner that verified the target; absent when nothing was verified.
+	// +optional
+	SignedBy *SignedBy `json:"signedBy,omitempty"`
 
 	// Matching counts Pods still on the source that the rollout will evict.
 	// +optional
@@ -138,9 +143,61 @@ type InFlightEviction struct {
 	Time      metav1.Time `json:"time"`
 }
 
+type SignedBy struct {
+	Name       string    `json:"name"`
+	UID        types.UID `json:"uid"`
+	Generation int64     `json:"generation"`
+}
+
 // +kubebuilder:object:root=true
 type ImagePatchList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ImagePatch `json:"items"`
+}
+
+// TrustedSigner vouches for ImagePatch targets: while any exists, a patch is active only if one of them verifies a cosign signature over its target.
+// +kubebuilder:object:root=true
+// +kubebuilder:resource:scope=Cluster
+type TrustedSigner struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec TrustedSignerSpec `json:"spec"`
+}
+
+// +kubebuilder:validation:XValidation:rule="has(self.key) != has(self.keyless)",message="set exactly one of key and keyless"
+type TrustedSignerSpec struct {
+	// Key is the PEM public key of a cosign key pair.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	Key string `json:"key,omitempty"`
+
+	// Keyless is a signing identity on the public Sigstore instance.
+	// +optional
+	Keyless *Keyless `json:"keyless,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="has(self.subject) != has(self.subjectRegExp)",message="set exactly one of subject and subjectRegExp"
+type Keyless struct {
+	// Issuer is the OIDC issuer, matched exactly.
+	// +kubebuilder:validation:MinLength=1
+	Issuer string `json:"issuer"`
+
+	// Subject is the certificate identity, matched exactly.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	Subject string `json:"subject,omitempty"`
+
+	// SubjectRegExp is a regular expression that must match the whole certificate identity.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	SubjectRegExp string `json:"subjectRegExp,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+type TrustedSignerList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []TrustedSigner `json:"items"`
 }

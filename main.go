@@ -14,6 +14,7 @@ import (
 
 	"github.com/lucarickli/repoint/api/v1alpha1"
 	"github.com/lucarickli/repoint/internal/controller"
+	"github.com/lucarickli/repoint/internal/verify"
 )
 
 func main() {
@@ -43,6 +44,7 @@ func main() {
 		Reader:   mgr.GetAPIReader(),
 		Recorder: mgr.GetEventRecorder("repoint"), // events.k8s.io/v1 Events, which the RBAC grants
 		Now:      time.Now,
+		Verify:   verify.Image,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		fail(err)

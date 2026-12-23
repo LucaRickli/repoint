@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end test on a throwaway kind cluster: a successful rollout behind a PDB, and a rollout whose target cannot be pulled.
+# End-to-end test on a throwaway kind cluster: a signature-verified rollout behind a PDB, and a rollout whose target cannot be pulled.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -58,6 +58,8 @@ cleanup() {
     k -n repoint-system logs deploy/repoint --tail=200 || true
     echo "=== imagepatches"
     k get imagepatch -o yaml || true
+    echo "=== trustedsigners"
+    k get trustedsigner -o yaml || true
   fi
   kind delete cluster --name "$cluster" || true
   exit "$rc"
@@ -73,7 +75,18 @@ kind load docker-image "$image" --name "$cluster"
 k apply -f "$root/.e2e/install.yaml"
 k -n repoint-system rollout status deploy/repoint --timeout=120s
 
-# Scenario 1: three replicas behind a PDB end up on the target, the workload spec is untouched.
+# signer SUBJECT: the TrustedSigner for registry.k8s.io's keyless signatures, with the given identity.
+signer() {
+  k apply -f - <<EOF
+apiVersion: repoint.rickli.dev/v1alpha1
+kind: TrustedSigner
+metadata: {name: e2e}
+spec:
+  keyless: {issuer: https://accounts.google.com, subject: $1}
+EOF
+}
+
+# Scenario 1: three replicas behind a PDB end up on the target once its signature verifies, the workload spec is untouched.
 k create namespace e2e-ok
 k apply -f - <<EOF
 apiVersion: apps/v1
@@ -95,6 +108,7 @@ spec:
   selector: {matchLabels: {app: web}}
 EOF
 wait_for 120 "e2e-ok on the source image" pods_all e2e-ok 3 registry.k8s.io/pause:3.9
+signer someone@example.com
 k apply -f - <<EOF
 apiVersion: repoint.rickli.dev/v1alpha1
 kind: ImagePatch
@@ -105,14 +119,21 @@ spec:
   namespaces: [e2e-ok]
   rollout: {readyTimeout: 60s}
 EOF
-# 30s settle, then one eviction per 10s poll at best.
+wait_for 120 "e2e-ok untrusted with the wrong signer" patch_field e2e-ok '{.status.conditions[?(@.type=="Active")].reason}' Untrusted
+pods_all e2e-ok 3 registry.k8s.io/pause:3.9
+echo "ok: e2e-ok Pods still on the source"
+signer krel-trust@k8s-releng-prod.iam.gserviceaccount.com
+# Up to 60s until the failed verification is retried, 30s settle, then one eviction per 10s poll at best.
 wait_for 400 "e2e-ok Pods on the target" pods_all e2e-ok 3 "$target"
 wait_for 60 "e2e-ok Pods annotated with the source" pods_annotated e2e-ok e2e-ok registry.k8s.io/pause:3.9
 wait_for 60 "e2e-ok status shows 3 patched" patch_field e2e-ok '{.status.patched}' 3
+patch_field e2e-ok '{.status.signedBy.name}' e2e
+echo "ok: e2e-ok signed by e2e"
 [[ "$(k -n e2e-ok get deploy web -o jsonpath='{.spec.template.spec.containers[0].image}')" == registry.k8s.io/pause:3.9 ]]
 echo "ok: Deployment spec still on the source"
 
 # Scenario 2: a target that cannot be pulled fails its namespace and the Pods return to the source.
+k delete trustedsigner e2e # the missing digest carries no signature
 k create namespace e2e-fail
 k apply -f - <<EOF
 apiVersion: apps/v1
@@ -139,4 +160,6 @@ spec:
 EOF
 wait_for 300 "e2e-fail namespace marked failed" patch_field e2e-fail '{.status.failedNamespaces[*].name}' e2e-fail
 wait_for 120 "e2e-fail Pods Ready on the source again" pods_all e2e-fail 2 registry.k8s.io/pause:3.8
+[[ "$(k -n repoint-system get pods -l app=repoint -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}')" == 0 ]]
+echo "ok: operator never restarted"
 echo "e2e passed"

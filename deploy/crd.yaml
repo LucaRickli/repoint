@@ -18,6 +18,9 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Active")].status
       name: Active
       type: string
+    - jsonPath: .status.signedBy.name
+      name: Signer
+      type: string
     - jsonPath: .status.matching
       name: Matching
       type: integer
@@ -121,8 +124,8 @@ spec:
                 format: int32
                 type: integer
               conditions:
-                description: 'Conditions: Active (reason Activated or Conflict), each
-                  with observedGeneration.'
+                description: 'Conditions: Active (reason Activated, Conflict or Untrusted),
+                  each with observedGeneration.'
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -254,6 +257,26 @@ spec:
                 description: Patched counts Pods running the target.
                 format: int32
                 type: integer
+              signedBy:
+                description: SignedBy is the TrustedSigner that verified the target;
+                  absent when nothing was verified.
+                properties:
+                  generation:
+                    format: int64
+                    type: integer
+                  name:
+                    type: string
+                  uid:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                required:
+                - generation
+                - name
+                - uid
+                type: object
               skipped:
                 description: Skipped counts matching Pods that are never evicted.
                 format: int32
@@ -270,3 +293,81 @@ spec:
     storage: true
     subresources:
       status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: trustedsigners.repoint.rickli.dev
+spec:
+  group: repoint.rickli.dev
+  names:
+    kind: TrustedSigner
+    listKind: TrustedSignerList
+    plural: trustedsigners
+    singular: trustedsigner
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: 'TrustedSigner vouches for ImagePatch targets: while any exists,
+          a patch is active only if one of them verifies a cosign signature over its
+          target.'
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              key:
+                description: Key is the PEM public key of a cosign key pair.
+                minLength: 1
+                type: string
+              keyless:
+                description: Keyless is a signing identity on the public Sigstore
+                  instance.
+                properties:
+                  issuer:
+                    description: Issuer is the OIDC issuer, matched exactly.
+                    minLength: 1
+                    type: string
+                  subject:
+                    description: Subject is the certificate identity, matched exactly.
+                    minLength: 1
+                    type: string
+                  subjectRegExp:
+                    description: SubjectRegExp is a regular expression that must match
+                      the whole certificate identity.
+                    minLength: 1
+                    type: string
+                required:
+                - issuer
+                type: object
+                x-kubernetes-validations:
+                - message: set exactly one of subject and subjectRegExp
+                  rule: has(self.subject) != has(self.subjectRegExp)
+            type: object
+            x-kubernetes-validations:
+            - message: set exactly one of key and keyless
+              rule: has(self.key) != has(self.keyless)
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
