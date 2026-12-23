@@ -322,53 +322,6 @@ func TestCRDRejects(t *testing.T) {
 	}
 }
 
-func TestTrustedSignerCRDRejects(t *testing.T) {
-	keyless := func(kv ...string) map[string]any {
-		m := map[string]any{}
-		for i := 0; i < len(kv); i += 2 {
-			m[kv[i]] = kv[i+1]
-		}
-		return map[string]any{"keyless": m}
-	}
-	for _, tc := range []struct {
-		name   string
-		spec   map[string]any // nil leaves spec out
-		reject string         // part of the expected error, empty when the object is valid
-	}{
-		{"control: key", map[string]any{"key": "k"}, ""},
-		{"control: subject", keyless("issuer", "i", "subject", "s"), ""},
-		{"control: subjectRegExp", keyless("issuer", "i", "subjectRegExp", "s"), ""},
-		{"no spec", nil, "spec"},
-		{"neither key nor keyless", map[string]any{}, "exactly one of key and keyless"},
-		{"key and keyless", map[string]any{"key": "k", "keyless": keyless("issuer", "i", "subject", "s")["keyless"]}, "exactly one of key and keyless"},
-		{"empty key", map[string]any{"key": ""}, "spec.key"},
-		{"no issuer", keyless("subject", "s"), "spec.keyless.issuer"},
-		{"empty issuer", keyless("issuer", "", "subject", "s"), "spec.keyless.issuer"},
-		{"neither subject nor subjectRegExp", keyless("issuer", "i"), "exactly one of subject and subjectRegExp"},
-		{"subject and subjectRegExp", keyless("issuer", "i", "subject", "s", "subjectRegExp", "s"), "exactly one of subject and subjectRegExp"},
-		{"empty subject", keyless("issuer", "i", "subject", ""), "spec.keyless.subject"},
-		{"empty subjectRegExp", keyless("issuer", "i", "subjectRegExp", ""), "spec.keyless.subjectRegExp"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := &unstructured.Unstructured{Object: map[string]any{
-				"apiVersion": "repoint.rickli.dev/v1alpha1",
-				"kind":       "TrustedSigner",
-				"metadata":   map[string]any{"name": "crd"},
-			}}
-			if tc.spec != nil {
-				s.Object["spec"] = tc.spec
-			}
-			err := k8s.Create(ctx, s, client.DryRunAll)
-			switch {
-			case tc.reject == "" && err != nil:
-				t.Fatal(err)
-			case tc.reject != "" && (!apierrors.IsInvalid(err) || !strings.Contains(err.Error(), tc.reject)):
-				t.Fatalf("got %v, want Invalid mentioning %q", err, tc.reject)
-			}
-		})
-	}
-}
-
 // Case 7.
 func TestCreateStoresNoStatus(t *testing.T) {
 	p := &v1alpha1.ImagePatch{

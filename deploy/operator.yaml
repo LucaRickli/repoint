@@ -15,7 +15,7 @@ metadata:
   name: repoint
 rules:
   - apiGroups: [repoint.rickli.dev]
-    resources: [imagepatches, trustedsigners]
+    resources: [imagepatches]
     verbs: [get, list, watch]
   - apiGroups: [repoint.rickli.dev]
     resources: [imagepatches/status]
@@ -101,15 +101,6 @@ spec:
       containers:
         - name: repoint
           image: ghcr.io/lucarickli/repoint:latest
-          env:
-            - name: DOCKER_CONFIG
-              value: /registry
-            - name: GOMEMLIMIT
-              value: 200MiB
-          volumeMounts:
-            - name: registry
-              mountPath: /registry
-              readOnly: true
           ports:
             - name: probes
               containerPort: 8081
@@ -132,12 +123,3 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-      volumes:
-        # Optional pull credentials for verifying signatures in private registries.
-        - name: registry
-          secret:
-            secretName: repoint-registry
-            optional: true
-            items:
-              - key: .dockerconfigjson
-                path: config.json

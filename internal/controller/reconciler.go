@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -35,24 +34,18 @@ const (
 	cleanupWindow    = 10 * time.Minute
 	maxAttempts      = 10
 	requeue          = 10 * time.Second
-	verifyTimeout    = 30 * time.Second
-	verifyRetry      = time.Minute
-	listTimeout      = 10 * time.Second
 )
 
 // ownerAPIVersion lists the controller owners whose Pods are evicted.
 var ownerAPIVersion = map[string]string{"ReplicaSet": "apps/v1", "StatefulSet": "apps/v1", "DaemonSet": "apps/v1", "ReplicationController": "v1"}
 
-var pullErrors = []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName"}
+var pullErrors = []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName", "SignatureValidationFailed"} // the last is a runtime signature policy refusing the image
 
 type Reconciler struct {
-	Client   client.Client // cached: Pods, TrustedSigners
+	Client   client.Client // cached: Pods
 	Reader   client.Reader // live: ImagePatches, owners, evicted Pods
 	Recorder events.EventRecorder
 	Now      func() time.Time
-	Verify   func(ctx context.Context, target string, signer v1alpha1.TrustedSignerSpec) error
-
-	untrustedAt map[types.UID]time.Time // last failed verification per ImagePatch; one reconcile worker, so no lock
 }
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -79,9 +72,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.Reader.List(ctx, &all); err != nil {
 		return ctrl.Result{}, err
 	}
-	maps.DeleteFunc(r.untrustedAt, func(uid types.UID, _ time.Time) bool {
-		return !slices.ContainsFunc(all.Items, func(q v1alpha1.ImagePatch) bool { return q.UID == uid })
-	})
 	i := slices.IndexFunc(all.Items, func(q v1alpha1.ImagePatch) bool { return q.Name == req.Name })
 	if i < 0 {
 		return ctrl.Result{}, nil
@@ -123,10 +113,8 @@ func blocker(all []v1alpha1.ImagePatch, p *v1alpha1.ImagePatch) string {
 }
 
 func (s *pass) run(ctx context.Context, blockedBy string) error {
-	if err := s.activate(ctx, blockedBy); err != nil {
-		return err
-	}
-	if !meta.IsStatusConditionTrue(s.p.Status.Conditions, "Active") {
+	s.activate(blockedBy)
+	if blockedBy != "" {
 		meta.RemoveStatusCondition(&s.p.Status.Conditions, "Swapping")
 		s.p.Status.InFlight = nil // nothing settles them while inactive, and they would keep their owners busy for every other patch
 		return s.save(ctx)
@@ -141,96 +129,23 @@ func (s *pass) run(ctx context.Context, blockedBy string) error {
 	return nil
 }
 
-// activate sets the Active condition; a new generation restarts the activation time, drops a signedBy for another target
-// and, unless paused, clears failedNamespaces. Other edits keep signedBy, which names the target it vouched for.
-func (s *pass) activate(ctx context.Context, blockedBy string) error {
+// activate sets the Active condition; a new generation restarts the activation time and, unless paused, clears failedNamespaces.
+func (s *pass) activate(blockedBy string) {
 	p := s.p
-	if old := meta.FindStatusCondition(p.Status.Conditions, "Active"); old == nil || old.ObservedGeneration != p.Generation {
-		if !p.Spec.Paused {
-			p.Status.FailedNamespaces = nil
-		}
-		if by := p.Status.SignedBy; by != nil && by.Target != p.Spec.Target {
-			p.Status.SignedBy = nil // trust() does not run in Conflict
-		}
-		meta.RemoveStatusCondition(&p.Status.Conditions, "Active")
-	}
 	c := metav1.Condition{
 		Type: "Active", Status: metav1.ConditionTrue, Reason: "Activated",
 		ObservedGeneration: p.Generation, LastTransitionTime: metav1.NewTime(s.now),
 	}
 	if blockedBy != "" {
 		c.Status, c.Reason, c.Message = metav1.ConditionFalse, "Conflict", "conflicts with "+blockedBy
-	} else if why, err := s.trust(ctx); err != nil {
-		return err
-	} else if why != "" {
-		c.Status, c.Reason, c.Message = metav1.ConditionFalse, "Untrusted", why
 	}
-	if meta.SetStatusCondition(&p.Status.Conditions, c) && c.Reason == "Untrusted" {
-		s.r.Recorder.Eventf(p, nil, corev1.EventTypeWarning, "Untrusted", "Verify", "%s", c.Message)
-	}
-	return nil
-}
-
-// trust sets signedBy and returns why no TrustedSigner vouches for the target, or "" when one does or none exists.
-func (s *pass) trust(ctx context.Context) (string, error) {
-	p, r := s.p, s.r
-	var signers v1alpha1.TrustedSignerList
-	lctx, cancel := context.WithTimeout(ctx, listTimeout) // a cache that never syncs, as without list RBAC, blocks until ctx ends
-	err := r.Client.List(lctx, &signers)
-	cancel()
-	if err != nil {
-		return "", err // never "no signers", which would switch verification off
-	}
-	if len(signers.Items) == 0 { // signers being deleted count, so deleting the last one does not switch verification off early
-		p.Status.SignedBy = nil
-		return "", nil
-	}
-	if by := p.Status.SignedBy; by != nil && slices.ContainsFunc(signers.Items, func(t v1alpha1.TrustedSigner) bool {
-		return by.Target == p.Spec.Target && t.UID == by.UID && t.Generation == by.Generation && t.DeletionTimestamp == nil
-	}) {
-		return "", nil
-	}
-	p.Status.SignedBy = nil
-	// Only an Untrusted condition of this generation waits: activate dropped older ones, and anything else must not stay active.
-	if c := meta.FindStatusCondition(p.Status.Conditions, "Active"); c != nil && c.Reason == "Untrusted" && s.now.Sub(r.untrustedAt[p.UID]) < verifyRetry {
-		return c.Message, nil
-	}
-	// Key signers first: a keyless one may spend the whole timeout waiting for the Sigstore root.
-	slices.SortFunc(signers.Items, func(a, b v1alpha1.TrustedSigner) int {
-		if (a.Spec.Keyless == nil) != (b.Spec.Keyless == nil) {
-			if a.Spec.Keyless == nil {
-				return -1
-			}
-			return 1
+	if old := meta.FindStatusCondition(p.Status.Conditions, "Active"); old == nil || old.ObservedGeneration != p.Generation {
+		if !p.Spec.Paused {
+			p.Status.FailedNamespaces = nil
 		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	// shortcut: verification runs in the single reconcile worker, so an unreachable registry delays every other patch by up to 30s per unverified patch per minute; move it to its own goroutine when that hurts.
-	vctx, cancel := context.WithTimeout(ctx, verifyTimeout)
-	defer cancel()
-	var errs []string
-	for _, t := range signers.Items {
-		if t.DeletionTimestamp != nil {
-			errs = append(errs, t.Name+": being deleted")
-			continue
-		}
-		err := r.Verify(vctx, p.Spec.Target, t.Spec)
-		if err == nil {
-			p.Status.SignedBy = &v1alpha1.SignedBy{Target: p.Spec.Target, Name: t.Name, UID: t.UID, Generation: t.Generation}
-			delete(r.untrustedAt, p.UID)
-			return "", nil
-		}
-		errs = append(errs, t.Name+": "+err.Error())
+		meta.RemoveStatusCondition(&p.Status.Conditions, "Active")
 	}
-	if r.untrustedAt == nil {
-		r.untrustedAt = map[types.UID]time.Time{}
-	}
-	r.untrustedAt[p.UID] = s.now
-	msg := strings.Join(strings.Fields(strings.Join(errs, "; ")), " ") // one line
-	if len(msg) > 1000 {
-		msg = strings.ToValidUTF8(msg[:1000], "") // an Event note holds at most 1kB
-	}
-	return msg, nil
+	meta.SetStatusCondition(&p.Status.Conditions, c)
 }
 
 func (s *pass) save(ctx context.Context) error {
