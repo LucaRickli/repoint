@@ -1,0 +1,16 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "automerge": true,
+  "minimumReleaseAge": "3 days",
+  "postUpdateOptions": ["gomodTidy"],
+  "customManagers": [
+    {
+      "description": "Tool versions in the go run and go install lines of hack/; a /cmd/... suffix is a package, not part of the module path.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^hack/.+\\.sh$/"],
+      "matchStrings": ["go (?:run|install) (?<depName>\\S+?)(?:/cmd/\\S+)?@(?<currentValue>v[\\w.-]+)"],
+      "datasourceTemplate": "go"
+    }
+  ]
+}
