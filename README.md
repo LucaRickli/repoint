@@ -26,6 +26,8 @@ kubectl apply -f https://github.com/lucarickli/repoint/releases/latest/download/
 
 This installs the CRD, the operator in the namespace `repoint-system`, and the admission policy with its binding. Release images are multi-arch (amd64, arm64), signed with keyless cosign, and carry build provenance and an SBOM. Each release also publishes the SBOM as SPDX files, and `install.yaml` pins the image by digest.
 
+[docs/install.md](docs/install.md) covers pinning a release and installing on Talos.
+
 ## Example
 
 ```yaml
