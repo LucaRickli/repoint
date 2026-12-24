@@ -29,6 +29,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
           tags: |
             ${{ env.IMAGE }}:${{ env.TAG }}
             ${{ env.IMAGE }}:latest
@@ -39,8 +40,15 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+      # One SPDX file per platform, read back from the SBOM the build attached to the image.
+      - run: |
+          for arch in amd64 arm64; do
+            docker buildx imagetools inspect "$IMAGE@${{ steps.build.outputs.digest }}" \
+              --format "{{ json (index .SBOM \"linux/$arch\").SPDX }}" > "repoint-$arch.spdx.json"
+            grep -q '"spdxVersion"' "repoint-$arch.spdx.json"
+          done
       # Pinned by digest so the manifest installs exactly the image that was signed.
       - run: ./hack/install-manifest.sh "$IMAGE:$TAG@${{ steps.build.outputs.digest }}" > install.yaml
-      - run: gh release upload "$TAG" install.yaml --clobber
+      - run: gh release upload "$TAG" install.yaml repoint-*.spdx.json --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
