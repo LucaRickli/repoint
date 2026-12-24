@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,9 +12,12 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/lucarickli/repoint/api/v1alpha1"
@@ -626,7 +630,7 @@ func TestPauseKeepsFailedNamespaces(t *testing.T) {
 	g.off = 6 * time.Minute
 	wantFailed(t, g.step(t, "pausefail"), ns)
 
-	pause := func(paused bool) *v1alpha1.ImagePatch {
+	pause := func(paused bool) *v1alpha1.ClusterImagePatch {
 		p := getPatch(t, "pausefail")
 		p.Spec.Paused = paused
 		if err := k8s.Update(ctx, p); err != nil {
@@ -825,4 +829,177 @@ func TestStuckTerminatingStatefulSet(t *testing.T) {
 	if terminating(t, ns, "web-1") {
 		t.Fatal("web-1 evicted while web-0 of the same StatefulSet is still going away")
 	}
+}
+
+// An ImagePatch rolls only its own namespace: the same image elsewhere is neither counted, evicted nor swapped.
+func TestNamespacedRollout(t *testing.T) {
+	g := newRig()
+	ns, other := newNS(t, "nsr"), newNS(t, "nsr-other")
+	ownA, ownB := own("ReplicaSet", "nsr-a"), own("ReplicaSet", "nsr-b")
+	running(t, ns, "a", ownA, nil, src("nsr"))
+	running(t, ns, "b", ownB, nil, src("nsr"))
+	running(t, other, "c", own("ReplicaSet", "nsr-c"), nil, src("nsr"))
+	newNSPatch(t, ns, "nsr", rolloutSpec(3))
+	if p := g.activateNS(t, ns, "nsr"); p.Status.Matching != 2 {
+		t.Fatalf("matching %d, want 2", p.Status.Matching)
+	}
+
+	g.off = 31 * time.Second
+	wantInFlight(t, g.stepNS(t, ns, "nsr"), ns+"/a", ns+"/b")
+	if terminating(t, other, "c") {
+		t.Fatal("evicted a Pod in another namespace")
+	}
+	if e := g.events(); !strings.Contains(e, "Evicted") {
+		t.Errorf("events %q lack Evicted", e)
+	}
+	for _, name := range []string{"a", "b"} {
+		gone(t, getPod(t, ns, name))
+	}
+	for _, o := range []*metav1.OwnerReference{ownA, ownB} {
+		repl := replacement(t, ns, o, src("nsr"), dst("nsr"))
+		if a := repl.Annotations["repoint.rickli.dev/nsr"]; a != src("nsr") {
+			t.Errorf("annotation %q, want %q", a, src("nsr"))
+		}
+		kubelet(t, repl, true, "")
+	}
+	p := g.stepNS(t, ns, "nsr")
+	wantInFlight(t, p)
+	if p.Status.Matching != 0 || p.Status.Patched != 2 {
+		t.Fatalf("matching %d patched %d, want 0 and 2", p.Status.Matching, p.Status.Patched)
+	}
+	if got := admit(t, mkPod(other, "", own("ReplicaSet", "nsr-new"), nil, src("nsr"))); images(got)[0] != src("nsr") {
+		t.Errorf("a Pod in another namespace was swapped to %v", images(got))
+	}
+}
+
+// An ImagePatch whose replacement never becomes Ready switches off its namespace and puts the Pod back on the source.
+func TestNamespacedFailure(t *testing.T) {
+	g := newRig()
+	ns := newNS(t, "nsf")
+	ownA := own("ReplicaSet", "nsf-a")
+	running(t, ns, "a", ownA, nil, src("nsf"))
+	newNSPatch(t, ns, "nsf", rolloutSpec(1))
+	g.activateNS(t, ns, "nsf")
+	g.off = 31 * time.Second
+	wantInFlight(t, g.stepNS(t, ns, "nsf"), ns+"/a")
+	gone(t, getPod(t, ns, "a"))
+	broken := replacement(t, ns, ownA, src("nsf"), dst("nsf"))
+	kubelet(t, broken, false, "")
+
+	g.off += 6 * time.Minute
+	p := g.stepNS(t, ns, "nsf")
+	wantFailed(t, p, ns)
+	wantInFlight(t, p)
+	if !terminating(t, ns, broken.Name) {
+		t.Error("the unready replacement was not deleted")
+	}
+	if e := g.events(); !strings.Contains(e, "NamespaceFailed") {
+		t.Errorf("events %q lack NamespaceFailed", e)
+	}
+	settle(t)
+	if got := admit(t, mkPod(ns, "", own("ReplicaSet", "nsf-new"), nil, src("nsf"))); images(got)[0] != src("nsf") {
+		t.Errorf("new Pod in the failed namespace was swapped to %v", images(got))
+	}
+}
+
+// Without the repoint-status policy, whoever controls a namespace can write the status of its ImagePatch: records there that
+// name another namespace are dropped before any patch reads them, and leave the stored status.
+func TestForgedStatus(t *testing.T) {
+	g := newRig()
+	victim, tenant := newNS(t, "forged-victim"), newNS(t, "forged-tenant")
+	ownV := own("ReplicaSet", "forged-v")
+	pod := running(t, victim, "v", ownV, nil, src("forged"))
+	// The shape of Pod that the clean-up of a failed namespace deletes for the tenant's patch.
+	bait := mkPod(victim, "bait", own("ReplicaSet", "forged-bait"), nil, dst("forged-tenant"))
+	bait.Annotations = map[string]string{"repoint.rickli.dev/forged-tenant": src("forged-tenant")}
+	if err := k8s.Create(ctx, bait); err != nil {
+		t.Fatal(err)
+	}
+	kubelet(t, bait, false, "")
+	newPatch(t, "forged", rolloutSpec(1), victim)
+	g.step(t, "forged")
+	spec := rolloutSpec(1)
+	spec.Paused = true // so that only the dropped records change its status
+	newNSPatch(t, tenant, "forged-tenant", spec)
+	q := g.stepNS(t, tenant, "forged-tenant")
+	q.Status.InFlight = []v1alpha1.InFlightEviction{{
+		Namespace: victim, Pod: pod.Name, PodUID: pod.UID, OwnerKind: "ReplicaSet", OwnerName: ownV.Name, OwnerUID: ownV.UID, Time: metav1.Now(),
+	}}
+	q.Status.FailedNamespaces = []v1alpha1.FailedNamespace{
+		{Name: victim, Pod: bait.Name, Reason: "forged", Time: metav1.Now()},
+		{Name: tenant, Pod: "x", Reason: "its own", Time: metav1.Now()},
+	}
+	if err := k8s.Status().Update(ctx, q); err != nil {
+		t.Fatal(err)
+	}
+
+	g.off = 31 * time.Second
+	wantInFlight(t, g.step(t, "forged"), victim+"/v") // the forged record does not keep the owner busy
+	q = g.stepNS(t, tenant, "forged-tenant")
+	wantInFlight(t, q)
+	wantFailed(t, q, tenant) // the only check that needs confine: no other path acts on another namespace's entry
+	// The patch's scope keeps the clean-up out of the victim's namespace even without confine.
+	if terminating(t, victim, bait.Name) {
+		t.Error("the tenant's patch deleted a Pod in another namespace")
+	}
+}
+
+// A record in the tenant's own namespace that names a Pod elsewhere by UID must not read that Pod: here, by keeping the
+// record and writing its deletion time into the status the tenant can read.
+func TestForgedPodUID(t *testing.T) {
+	g := newRig()
+	victim, tenant := newNS(t, "uid-victim"), newNS(t, "uid-tenant")
+	pod := running(t, victim, "v", own("ReplicaSet", "uid-v"), nil, "example.com/uid-other:1")
+	if err := k8s.Delete(ctx, pod); err != nil { // graceful: stays Terminating
+		t.Fatal(err)
+	}
+	spec := rolloutSpec(1)
+	spec.Paused = true
+	newNSPatch(t, tenant, "uid-tenant", spec)
+	q := g.stepNS(t, tenant, "uid-tenant")
+	q.Status.InFlight = []v1alpha1.InFlightEviction{{
+		Namespace: tenant, Pod: "x", PodUID: pod.UID, OwnerKind: "ReplicaSet", OwnerName: "x", OwnerUID: "x", Time: metav1.NewTime(time.Now().Add(-time.Hour)),
+	}}
+	if err := k8s.Status().Update(ctx, q); err != nil {
+		t.Fatal(err)
+	}
+	wantInFlight(t, g.stepNS(t, tenant, "uid-tenant")) // an hour old with no replacement in its namespace: void
+}
+
+// Without the repoint-status policy, whoever controls a namespace can store a time in its ImagePatch status that the API
+// server accepts and Go cannot parse: that ImagePatch fails alone, and every other patch carries on, also one of the same name.
+func TestUndecodableStatus(t *testing.T) {
+	g := newRig()
+	ns, other := newNS(t, "undecodable"), newNS(t, "undecodable-b")
+	newPatch(t, "undecodable", rolloutSpec(1))
+	newNSPatch(t, other, "undecodable", v1alpha1.ImagePatchSpec{Source: src("undecodable-b")}) // another source, or the ClusterImagePatch blocks it
+	for i, when := range []string{"2020-01-01T00:00:00ZTx", "2020-01-01t00:00:00z", "2020-01-01T00:00:00a5Z", "2020-01-01T00:00:00+99:00"} {
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(v1alpha1.GroupVersion.WithKind("ImagePatch"))
+		u.SetNamespace(ns)
+		u.SetName(fmt.Sprintf("junk-%d", i))
+		if i == 0 {
+			u.SetName("undecodable") // the name of both patches above
+		}
+		u.Object["spec"] = map[string]any{"source": src("junk"), "target": dst("junk")}
+		if err := k8s.Create(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := k8s.Delete(ctx, u); err != nil {
+				t.Error(err)
+			}
+		})
+		u.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True", "reason": "Activated", "message": "", "lastTransitionTime": when}}}
+		if err := k8s.Status().Update(ctx, u); err != nil {
+			t.Fatalf("%q: %v", when, err)
+		}
+		if _, err := g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: u.GetName()}}); err == nil {
+			t.Errorf("reconciled an ImagePatch whose lastTransitionTime is %q", when)
+		}
+	}
+	active(t, g.step(t, "undecodable"), metav1.ConditionTrue, "Activated")
+	active(t, g.stepNS(t, other, "undecodable"), metav1.ConditionTrue, "Activated")
+	newNSPatch(t, ns, "undecodable-ok", v1alpha1.ImagePatchSpec{}) // beside the junk, under another name and source
+	active(t, g.stepNS(t, ns, "undecodable-ok"), metav1.ConditionTrue, "Activated")
 }

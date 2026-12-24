@@ -1,19 +1,26 @@
 package controller
 
 import (
+	"context"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/lucarickli/repoint/api/v1alpha1"
 )
@@ -30,27 +37,56 @@ func newRig() *rig {
 	return g
 }
 
-// step runs one reconcile. The rig's clock runs ahead of the API server's whenever off > 0.
-func (g *rig) step(t *testing.T, name string) *v1alpha1.ImagePatch {
+// reconcile runs one reconcile. The rig's clock runs ahead of the API server's whenever off > 0.
+func (g *rig) reconcile(t *testing.T, ns, name string) {
 	t.Helper()
-	if _, err := g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}); err != nil {
+	if _, err := g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// step runs one reconcile of the ClusterImagePatch name.
+func (g *rig) step(t *testing.T, name string) *v1alpha1.ClusterImagePatch {
+	t.Helper()
+	g.reconcile(t, "", name)
 	return getPatch(t, name)
 }
 
+// stepNS runs one reconcile of the ImagePatch ns/name.
+func (g *rig) stepNS(t *testing.T, ns, name string) *v1alpha1.ImagePatch {
+	t.Helper()
+	g.reconcile(t, ns, name)
+	return getNSPatch(t, ns, name)
+}
+
 // activate runs the first reconcile and waits until admission sees the patch as active.
-func (g *rig) activate(t *testing.T, name string) *v1alpha1.ImagePatch {
+func (g *rig) activate(t *testing.T, name string) *v1alpha1.ClusterImagePatch {
 	t.Helper()
 	p := g.step(t, name)
 	settle(t)
 	return p
 }
 
-func getPatch(t *testing.T, name string) *v1alpha1.ImagePatch {
+func (g *rig) activateNS(t *testing.T, ns, name string) *v1alpha1.ImagePatch {
+	t.Helper()
+	p := g.stepNS(t, ns, name)
+	settle(t)
+	return p
+}
+
+func getPatch(t *testing.T, name string) *v1alpha1.ClusterImagePatch {
+	t.Helper()
+	p := &v1alpha1.ClusterImagePatch{}
+	if err := k8s.Get(ctx, client.ObjectKey{Name: name}, p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func getNSPatch(t *testing.T, ns, name string) *v1alpha1.ImagePatch {
 	t.Helper()
 	p := &v1alpha1.ImagePatch{}
-	if err := k8s.Get(ctx, client.ObjectKey{Name: name}, p); err != nil {
+	if err := k8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, p); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -190,16 +226,16 @@ func terminating(t *testing.T, ns, name string) bool {
 	return getPod(t, ns, name).DeletionTimestamp != nil
 }
 
-func inFlight(p *v1alpha1.ImagePatch) []string {
+func inFlight(p client.Object) []string {
 	var out []string
-	for _, rec := range p.Status.InFlight {
+	for _, rec := range view(p).status.InFlight {
 		out = append(out, rec.Namespace+"/"+rec.Pod)
 	}
 	slices.Sort(out)
 	return out
 }
 
-func wantInFlight(t *testing.T, p *v1alpha1.ImagePatch, want ...string) {
+func wantInFlight(t *testing.T, p client.Object, want ...string) {
 	t.Helper()
 	slices.Sort(want)
 	if got := inFlight(p); !slices.Equal(got, want) {
@@ -207,26 +243,26 @@ func wantInFlight(t *testing.T, p *v1alpha1.ImagePatch, want ...string) {
 	}
 }
 
-func failedNames(p *v1alpha1.ImagePatch) []string {
+func failedNames(p client.Object) []string {
 	var out []string
-	for _, f := range p.Status.FailedNamespaces {
+	for _, f := range view(p).status.FailedNamespaces {
 		out = append(out, f.Name)
 	}
 	return out
 }
 
-func wantFailed(t *testing.T, p *v1alpha1.ImagePatch, want ...string) {
+func wantFailed(t *testing.T, p client.Object, want ...string) {
 	t.Helper()
 	if got := failedNames(p); !slices.Equal(got, want) {
 		t.Fatalf("failedNamespaces %v, want %v", got, want)
 	}
 }
 
-func active(t *testing.T, p *v1alpha1.ImagePatch, status metav1.ConditionStatus, reason string) *metav1.Condition {
+func active(t *testing.T, p client.Object, status metav1.ConditionStatus, reason string) *metav1.Condition {
 	t.Helper()
-	c := meta.FindStatusCondition(p.Status.Conditions, "Active")
-	if c == nil || c.Status != status || c.Reason != reason || c.ObservedGeneration != p.Generation {
-		t.Fatalf("Active condition %+v, want %s/%s at generation %d", c, status, reason, p.Generation)
+	c := meta.FindStatusCondition(view(p).status.Conditions, "Active")
+	if c == nil || c.Status != status || c.Reason != reason || c.ObservedGeneration != p.GetGeneration() {
+		t.Fatalf("Active condition %+v, want %s/%s at generation %d", c, status, reason, p.GetGeneration())
 	}
 	return c
 }
@@ -272,7 +308,7 @@ func TestActivation(t *testing.T) {
 func TestConflicts(t *testing.T) {
 	g := newRig()
 	mk := func(name, source, target string) {
-		p := &v1alpha1.ImagePatch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.ImagePatchSpec{Source: source, Target: target}}
+		p := &v1alpha1.ClusterImagePatch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.ClusterImagePatchSpec{ImagePatchSpec: v1alpha1.ImagePatchSpec{Source: source, Target: target}}}
 		if err := k8s.Create(ctx, p); err != nil {
 			t.Fatal(err)
 		}
@@ -304,7 +340,7 @@ func TestConflicts(t *testing.T) {
 func TestConflictsPinned(t *testing.T) {
 	g := newRig()
 	mk := func(name, source, target string) {
-		p := &v1alpha1.ImagePatch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.ImagePatchSpec{Source: source, Target: target}}
+		p := &v1alpha1.ClusterImagePatch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.ClusterImagePatchSpec{ImagePatchSpec: v1alpha1.ImagePatchSpec{Source: source, Target: target}}}
 		if err := k8s.Create(ctx, p); err != nil {
 			t.Fatal(err)
 		}
@@ -325,5 +361,146 @@ func TestConflictsPinned(t *testing.T) {
 	}
 	for _, name := range []string{"pin-2", "pin-4", "pin-6", "pin-8"} {
 		active(t, g.step(t, name), metav1.ConditionFalse, "Conflict")
+	}
+}
+
+// Every ClusterImagePatch comes before every ImagePatch, and patches whose namespaces do not meet never conflict.
+func TestConflictsAcrossKinds(t *testing.T) {
+	g := newRig()
+	a, b := newNS(t, "kinds-a"), newNS(t, "kinds-b")
+	cluster := func(name, source, target string, namespaces ...string) {
+		p := &v1alpha1.ClusterImagePatch{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.ClusterImagePatchSpec{
+			ImagePatchSpec: v1alpha1.ImagePatchSpec{Source: source, Target: target}, Namespaces: namespaces,
+		}}
+		if err := k8s.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	namespaced := func(ns, name, source, target string) {
+		p := &v1alpha1.ImagePatch{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Spec: v1alpha1.ImagePatchSpec{Source: source, Target: target}}
+		if err := k8s.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conflict := func(p client.Object, with string) {
+		t.Helper()
+		if c := active(t, p, metav1.ConditionFalse, "Conflict"); c.Message != "conflicts with "+with {
+			t.Errorf("%s: message %q, want it to name %s", p.GetName(), c.Message, with)
+		}
+	}
+	namespaced(a, "kinds-old", src("kinds-1"), dst("kinds-old"))
+	time.Sleep(time.Second) // so that the ImagePatch is older to the second
+	cluster("kinds-1", src("kinds-1"), dst("kinds-1"), a)
+	namespaced(a, "kinds-2", src("kinds-2"), dst("kinds-2a"))
+	namespaced(b, "kinds-2", src("kinds-2"), dst("kinds-2b")) // same source, another namespace
+	// Names sort in creation order, as in TestConflicts.
+	namespaced(a, "kinds-3", src("kinds-3"), dst("kinds-3"))
+	namespaced(a, "kinds-4", src("kinds-3"), dst("kinds-4")) // same source, same namespace
+	cluster("kinds-5a", src("kinds-5"), dst("kinds-5a"), a)
+	cluster("kinds-5b", src("kinds-5"), dst("kinds-5b"), b) // same source, other namespaces
+	cluster("kinds-6", src("kinds-6"), dst("kinds-6"))
+	namespaced(b, "kinds-6", dst("kinds-6"), dst("kinds-6b")) // its source is the ClusterImagePatch's target
+	cluster("kinds-7", src("kinds-7"), dst("kinds-7"), b)
+	namespaced(a, "kinds-7", src("kinds-7"), dst("kinds-7a")) // same source outside the ClusterImagePatch's namespaces
+
+	conflict(g.stepNS(t, a, "kinds-old"), "ClusterImagePatch kinds-1")
+	active(t, g.step(t, "kinds-1"), metav1.ConditionTrue, "Activated")
+	active(t, g.stepNS(t, a, "kinds-2"), metav1.ConditionTrue, "Activated")
+	active(t, g.stepNS(t, b, "kinds-2"), metav1.ConditionTrue, "Activated")
+	active(t, g.stepNS(t, a, "kinds-3"), metav1.ConditionTrue, "Activated")
+	conflict(g.stepNS(t, a, "kinds-4"), "ImagePatch kinds-a/kinds-3")
+	active(t, g.step(t, "kinds-5a"), metav1.ConditionTrue, "Activated")
+	active(t, g.step(t, "kinds-5b"), metav1.ConditionTrue, "Activated")
+	active(t, g.step(t, "kinds-6"), metav1.ConditionTrue, "Activated")
+	conflict(g.stepNS(t, b, "kinds-6"), "ClusterImagePatch kinds-6")
+	active(t, g.step(t, "kinds-7"), metav1.ConditionTrue, "Activated")
+	active(t, g.stepNS(t, a, "kinds-7"), metav1.ConditionTrue, "Activated")
+}
+
+// serialReader holds every reconcile in its first List for a moment, so that a reconcile running beside it shows.
+type serialReader struct {
+	client.Reader
+	t       *testing.T
+	running atomic.Int32
+}
+
+func (c *serialReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1alpha1.ClusterImagePatchList); ok {
+		if c.running.Add(1) > 1 {
+			c.t.Error("two reconciles at once")
+		}
+		time.Sleep(500 * time.Millisecond)
+		c.running.Add(-1)
+	}
+	return c.Reader.List(ctx, list, opts...)
+}
+
+// The manager serves both kinds through one controller, whose one worker keeps reconciles from overlapping.
+func TestOneController(t *testing.T) {
+	mine := map[string]string{"repoint-test": "one-controller"}
+	only := cache.ByObject{Label: labels.SelectorFromSet(mine)} // the other tests' patches are not this manager's
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:     scheme,
+		Metrics:    metricsserver.Options{BindAddress: "0"},
+		Cache:      cache.Options{ByObject: map[client.Object]cache.ByObject{&v1alpha1.ClusterImagePatch{}: only, &v1alpha1.ImagePatch{}: only}},
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Reconciler{Client: mgr.GetClient(), Reader: &serialReader{Reader: k8s, t: t}, Recorder: events.NewFakeRecorder(1000), Now: time.Now}
+	if err := r.SetupWithManager(mgr); err != nil {
+		t.Fatal(err)
+	}
+	patches := []client.Object{
+		&v1alpha1.ClusterImagePatch{ObjectMeta: metav1.ObjectMeta{Name: "one", Labels: mine}, Spec: v1alpha1.ClusterImagePatchSpec{
+			ImagePatchSpec: v1alpha1.ImagePatchSpec{Source: src("one"), Target: dst("one")},
+		}},
+		&v1alpha1.ImagePatch{ObjectMeta: metav1.ObjectMeta{Name: "one", Namespace: "team-a", Labels: mine}, Spec: v1alpha1.ImagePatchSpec{Source: src("one-ns"), Target: dst("one")}},
+	}
+	for _, p := range patches {
+		if err := k8s.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A status time that Go cannot parse, which a typed cache of ImagePatches would never get past.
+	junk := &unstructured.Unstructured{}
+	junk.SetGroupVersionKind(v1alpha1.GroupVersion.WithKind("ImagePatch"))
+	junk.SetNamespace("team-b")
+	junk.SetName("one-junk")
+	junk.SetLabels(mine)
+	junk.Object["spec"] = map[string]any{"source": src("one-junk"), "target": dst("one-junk")}
+	if err := k8s.Create(ctx, junk); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := k8s.Delete(ctx, junk); err != nil {
+			t.Error(err)
+		}
+	}()
+	junk.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True", "reason": "Activated", "message": "", "lastTransitionTime": "2020-01-01T00:00:00ZTx"}}}
+	if err := k8s.Status().Update(ctx, junk); err != nil {
+		t.Fatal(err)
+	}
+	mctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(mctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, p := range patches {
+		deadline := time.Now().Add(30 * time.Second)
+		for !meta.IsStatusConditionTrue(view(p).status.Conditions, "Active") {
+			if time.Now().After(deadline) {
+				t.Fatalf("%T %s was never reconciled", p, p.GetName())
+			}
+			time.Sleep(100 * time.Millisecond)
+			if err := k8s.Get(ctx, client.ObjectKeyFromObject(p), p); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

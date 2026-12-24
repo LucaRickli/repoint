@@ -48,7 +48,7 @@ Talos downloads and applies the manifest within seconds, without a reboot. On a 
 
 ### Upgrading
 
-Change the version in the URL and patch again. Talos then creates the objects that are new in that release, but leaves the existing ones, such as the operator Deployment and the admission policy, as they were. Sync them with the Kubernetes upgrade command, naming the version the cluster already runs:
+Change the version in the URL and patch again. Talos then creates the objects that are new in that release, but leaves the existing ones, such as the operator Deployment and the admission policies, as they were. Sync them with the Kubernetes upgrade command, naming the version the cluster already runs:
 
 ```sh
 talosctl -n <control-plane-ip> patch mc --patch @repoint.yaml
@@ -70,7 +70,7 @@ $patch: delete
 talosctl -n <control-plane-ip> patch mc --patch @repoint-delete.yaml
 ```
 
-This alone removes nothing from the cluster: repoint keeps running. The next `talosctl upgrade-k8s`, including a routine Kubernetes upgrade, then deletes everything the manifest created: the operator, the admission policy, the CRD and with it every `ImagePatch`. Run it right away if you want repoint gone. If you only want to stop Talos from managing repoint, first hand the objects over as the Talos guide on [upgrading Kubernetes](https://docs.siderolabs.com/kubernetes-guides/advanced-guides/upgrading-kubernetes) describes.
+This alone removes nothing from the cluster: repoint keeps running. The next `talosctl upgrade-k8s`, including a routine Kubernetes upgrade, then deletes everything the manifest created: the operator, the admission policies, the CRDs and with them every `ClusterImagePatch` and `ImagePatch`. Run it right away if you want repoint gone. If you only want to stop Talos from managing repoint, first hand the objects over as the Talos guide on [upgrading Kubernetes](https://docs.siderolabs.com/kubernetes-guides/advanced-guides/upgrading-kubernetes) describes.
 
 ### Without access to GitHub
 

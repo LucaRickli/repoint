@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prints the CRD, operator and admission policy as one YAML stream, with the operator image set to $1.
+# Prints the CRDs, the operator and the admission policies as one YAML stream, with the operator image set to $1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

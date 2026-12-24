@@ -16,12 +16,15 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/lucarickli/repoint/api/v1alpha1"
@@ -43,23 +46,64 @@ var pullErrors = []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName"
 
 type Reconciler struct {
 	Client   client.Client // cached: Pods, ReplicaSets
-	Reader   client.Reader // live: ImagePatches, owners, evicted Pods
+	Reader   client.Reader // live: patches, owners, evicted Pods
 	Recorder events.EventRecorder
 	Now      func() time.Time
 }
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Our own status writes must not trigger a reconcile, or a refused eviction would loop.
+	changed := builder.WithPredicates(predicate.GenerationChangedPredicate{})
+	// One controller, so one worker, for both kinds: evict() reads the other patches' in-flight records, so no two reconciles may overlap.
+	// Metadata only for ImagePatches: a typed cache never syncs past one status that Go cannot decode (see Reconcile).
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.ImagePatch{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&v1alpha1.ClusterImagePatch{}, changed).
+		Watches(&v1alpha1.ImagePatch{}, &handler.EnqueueRequestForObject{}, changed, builder.OnlyMetadata).
 		Complete(r)
+}
+
+// patch is a ClusterImagePatch or an ImagePatch as the rollout sees it.
+type patch struct {
+	*metav1.ObjectMeta
+	obj        client.Object // for status writes and events
+	spec       *v1alpha1.ImagePatchSpec
+	status     *v1alpha1.ImagePatchStatus
+	namespaces []string // empty means every namespace that is not excluded
+	cluster    bool
+}
+
+func view(obj client.Object) *patch {
+	switch o := obj.(type) {
+	case *v1alpha1.ClusterImagePatch:
+		return &patch{ObjectMeta: &o.ObjectMeta, obj: o, spec: &o.Spec.ImagePatchSpec, status: &o.Status, namespaces: o.Spec.Namespaces, cluster: true}
+	case *v1alpha1.ImagePatch:
+		return &patch{ObjectMeta: &o.ObjectMeta, obj: o, spec: &o.Spec, status: &o.Status, namespaces: []string{o.Namespace}}
+	}
+	panic(fmt.Sprintf("%T is not a patch", obj))
+}
+
+func (p *patch) String() string {
+	if p.cluster {
+		return "ClusterImagePatch " + p.Name
+	}
+	return "ImagePatch " + p.Namespace + "/" + p.Name
+}
+
+// confine drops the records of an ImagePatch that name another namespace: where the repoint-status policy is missing, whoever
+// controls its namespace can write its status.
+func (p *patch) confine() {
+	if p.cluster {
+		return
+	}
+	p.status.InFlight = slices.DeleteFunc(p.status.InFlight, func(rec v1alpha1.InFlightEviction) bool { return rec.Namespace != p.Namespace })
+	p.status.FailedNamespaces = slices.DeleteFunc(p.status.FailedNamespaces, func(f v1alpha1.FailedNamespace) bool { return f.Name != p.Namespace })
 }
 
 // pass is the state of one reconcile.
 type pass struct {
 	r      *Reconciler
-	p      *v1alpha1.ImagePatch
-	all    []v1alpha1.ImagePatch // every ImagePatch; p points into it
+	p      *patch
+	all    []*patch // every patch of both kinds; p is one of them
 	now    time.Time
 	pods   []corev1.Pod
 	owners map[string]client.Object // live owners read in this pass; nil when not readable
@@ -67,57 +111,101 @@ type pass struct {
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	var all v1alpha1.ImagePatchList
+	var cluster v1alpha1.ClusterImagePatchList
+	// Decoded one by one: where the repoint-status policy is missing, whoever controls a namespace can store an ImagePatch status
+	// time that the API server accepts and Go cannot parse.
+	var namespaced unstructured.UnstructuredList
+	namespaced.SetGroupVersionKind(v1alpha1.GroupVersion.WithKind("ImagePatchList"))
 	// Live, so that the other patches' in-flight records are current when evict() checks them.
-	if err := r.Reader.List(ctx, &all); err != nil {
+	if err := r.Reader.List(ctx, &cluster); err != nil {
 		return ctrl.Result{}, err
 	}
-	i := slices.IndexFunc(all.Items, func(q v1alpha1.ImagePatch) bool { return q.Name == req.Name })
+	if err := r.Reader.List(ctx, &namespaced); err != nil {
+		return ctrl.Result{}, err
+	}
+	var all []*patch
+	for i := range cluster.Items {
+		all = append(all, view(&cluster.Items[i]))
+	}
+	for _, u := range namespaced.Items {
+		if u.GetNamespace() == "" {
+			continue // served by a cluster-scoped CRD, so not ours to write: confine() would drop its records and save() write that back
+		}
+		o := &v1alpha1.ImagePatch{}
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, o); err != nil {
+			if u.GetNamespace() == req.Namespace && u.GetName() == req.Name {
+				return ctrl.Result{}, err
+			}
+			continue // its own reconcile reports it
+		}
+		all = append(all, view(o))
+	}
+	// A ClusterImagePatch has no namespace, so the request's namespace tells the kinds apart.
+	i := slices.IndexFunc(all, func(q *patch) bool { return q.Namespace == req.Namespace && q.Name == req.Name })
 	if i < 0 {
 		return ctrl.Result{}, nil
 	}
-	p := &all.Items[i]
-	s := &pass{r: r, p: p, all: all.Items, now: r.Now(), owners: map[string]client.Object{}, saved: *p.Status.DeepCopy()}
+	p := all[i]
+	s := &pass{r: r, p: p, all: all, now: r.Now(), owners: map[string]client.Object{}, saved: *p.status.DeepCopy()}
+	for _, q := range all {
+		q.confine() // after saved, so that the next save drops the records from the stored status too
+	}
 	// shortcut: the 10s poll replaces Pod watches, so a rollout step takes up to 10s; upgrade when that is too slow.
-	if err := s.run(ctx, blocker(all.Items, p)); err != nil {
+	if err := s.run(ctx, blocker(all, p)); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
-// blocker returns the earlier active ImagePatch that p conflicts with, or "".
-func blocker(all []v1alpha1.ImagePatch, p *v1alpha1.ImagePatch) string {
-	sorted := slices.SortedFunc(slices.Values(all), func(a, b v1alpha1.ImagePatch) int {
+// blocker returns the earlier active patch that p conflicts with, or "". Every ClusterImagePatch comes before every ImagePatch,
+// so an ImagePatch never blocks one.
+func blocker(all []*patch, p *patch) string {
+	sorted := slices.SortedFunc(slices.Values(all), func(a, b *patch) int {
+		if a.cluster != b.cluster {
+			if a.cluster {
+				return -1
+			}
+			return 1
+		}
 		if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
 			return c
 		}
-		return strings.Compare(a.Name, b.Name)
+		return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
 	})
-	var active []*v1alpha1.ImagePatch
-	for i, q := range sorted {
-		by := ""
+	var active []*patch
+	for _, q := range sorted {
+		var by *patch
 		for _, a := range active {
-			if matchesSource(a.Spec.Source, q.Spec.Source) || matchesSource(q.Spec.Source, a.Spec.Source) ||
-				matchesSource(q.Spec.Target, a.Spec.Source) || matchesSource(a.Spec.Target, q.Spec.Source) {
-				by = a.Name
+			// The images first: the scope test is the costly one.
+			if (matchesSource(a.spec.Source, q.spec.Source) || matchesSource(q.spec.Source, a.spec.Source) ||
+				matchesSource(q.spec.Target, a.spec.Source) || matchesSource(a.spec.Target, q.spec.Source)) && overlap(a, q) {
+				by = a
 				break
 			}
 		}
-		if q.Name == p.Name {
-			return by
+		if q == p {
+			if by == nil {
+				return ""
+			}
+			return by.String()
 		}
-		if by == "" {
-			active = append(active, &sorted[i])
+		if by == nil {
+			active = append(active, q)
 		}
 	}
 	return ""
 }
 
+// overlap reports whether both patches can match Pods of one namespace.
+func overlap(a, b *patch) bool {
+	return len(a.namespaces) == 0 || len(b.namespaces) == 0 || slices.ContainsFunc(a.namespaces, func(ns string) bool { return slices.Contains(b.namespaces, ns) })
+}
+
 func (s *pass) run(ctx context.Context, blockedBy string) error {
 	s.activate(blockedBy)
 	if blockedBy != "" {
-		meta.RemoveStatusCondition(&s.p.Status.Conditions, "Swapping")
-		s.p.Status.InFlight = nil // nothing settles them while inactive, and they would keep their owners busy for every other patch
+		meta.RemoveStatusCondition(&s.p.status.Conditions, "Swapping")
+		s.p.status.InFlight = nil // nothing settles them while inactive, and they would keep their owners busy for every other patch
 		return s.save(ctx)
 	}
 	if err := s.rollout(ctx); err != nil {
@@ -140,23 +228,23 @@ func (s *pass) activate(blockedBy string) {
 	if blockedBy != "" {
 		c.Status, c.Reason, c.Message = metav1.ConditionFalse, "Conflict", "conflicts with "+blockedBy
 	}
-	if old := meta.FindStatusCondition(p.Status.Conditions, "Active"); old == nil || old.ObservedGeneration != p.Generation {
-		if !p.Spec.Paused {
-			p.Status.FailedNamespaces = nil
+	if old := meta.FindStatusCondition(p.status.Conditions, "Active"); old == nil || old.ObservedGeneration != p.Generation {
+		if !p.spec.Paused {
+			p.status.FailedNamespaces = nil
 		}
-		meta.RemoveStatusCondition(&p.Status.Conditions, "Active")
+		meta.RemoveStatusCondition(&p.status.Conditions, "Active")
 	}
-	meta.SetStatusCondition(&p.Status.Conditions, c)
+	meta.SetStatusCondition(&p.status.Conditions, c)
 }
 
 func (s *pass) save(ctx context.Context) error {
-	if equality.Semantic.DeepEqual(s.saved, s.p.Status) {
+	if equality.Semantic.DeepEqual(s.saved, *s.p.status) {
 		return nil
 	}
-	if err := s.r.Client.Status().Update(ctx, s.p); err != nil {
+	if err := s.r.Client.Status().Update(ctx, s.p.obj); err != nil {
 		return err
 	}
-	s.saved = *s.p.Status.DeepCopy()
+	s.saved = *s.p.status.DeepCopy()
 	return nil
 }
 
@@ -180,12 +268,12 @@ func (s *pass) rollout(ctx context.Context) error {
 	}
 	s.resolve(ctx, rss.Items)
 	cands := s.count(ctx)
-	act := meta.FindStatusCondition(s.p.Status.Conditions, "Active").LastTransitionTime.Time
-	if s.p.Spec.Paused || s.now.Sub(act) < settleTime {
-		meta.RemoveStatusCondition(&s.p.Status.Conditions, "Swapping")
+	act := meta.FindStatusCondition(s.p.status.Conditions, "Active").LastTransitionTime.Time
+	if s.p.spec.Paused || s.now.Sub(act) < settleTime {
+		meta.RemoveStatusCondition(&s.p.status.Conditions, "Swapping")
 		return nil
 	}
-	if c := meta.FindStatusCondition(s.p.Status.Conditions, "Swapping"); c != nil && c.Status == metav1.ConditionFalse && s.now.Sub(c.LastTransitionTime.Time) < stallWindow {
+	if c := meta.FindStatusCondition(s.p.status.Conditions, "Swapping"); c != nil && c.Status == metav1.ConditionFalse && s.now.Sub(c.LastTransitionTime.Time) < stallWindow {
 		return nil // a replacement came back unswapped (see settled), so the policy may not be swapping
 	}
 	s.setSwapping(metav1.ConditionTrue, "Swapping", "")
@@ -193,31 +281,33 @@ func (s *pass) rollout(ctx context.Context) error {
 }
 
 func (s *pass) setSwapping(status metav1.ConditionStatus, reason, msg string) {
-	changed := meta.SetStatusCondition(&s.p.Status.Conditions, metav1.Condition{
+	changed := meta.SetStatusCondition(&s.p.status.Conditions, metav1.Condition{
 		Type: "Swapping", Status: status, Reason: reason, Message: msg,
 		ObservedGeneration: s.p.Generation, LastTransitionTime: metav1.NewTime(s.now),
 	})
 	if changed && status == metav1.ConditionFalse {
-		s.r.Recorder.Eventf(s.p, nil, corev1.EventTypeWarning, reason, "Stall", "%s", msg)
+		s.r.Recorder.Eventf(s.p.obj, nil, corev1.EventTypeWarning, reason, "Stall", "%s", msg)
 	}
 }
 
 func (s *pass) failed(ns string) bool {
-	return slices.ContainsFunc(s.p.Status.FailedNamespaces, func(f v1alpha1.FailedNamespace) bool { return f.Name == ns })
+	return slices.ContainsFunc(s.p.status.FailedNamespaces, func(f v1alpha1.FailedNamespace) bool { return f.Name == ns })
 }
 
 func (s *pass) fail(ns, pod, reason string) {
 	if s.failed(ns) {
 		return
 	}
-	s.p.Status.FailedNamespaces = append(s.p.Status.FailedNamespaces, v1alpha1.FailedNamespace{Name: ns, Pod: pod, Reason: reason, Time: metav1.NewTime(s.now)})
-	s.r.Recorder.Eventf(s.p, nil, corev1.EventTypeWarning, "NamespaceFailed", "FailNamespace", "namespace %s: %s", ns, reason)
+	s.p.status.FailedNamespaces = append(s.p.status.FailedNamespaces, v1alpha1.FailedNamespace{Name: ns, Pod: pod, Reason: reason, Time: metav1.NewTime(s.now)})
+	s.r.Recorder.Eventf(s.p.obj, nil, corev1.EventTypeWarning, "NamespaceFailed", "FailNamespace", "namespace %s: %s", ns, reason)
 }
 
 // runsTarget is Matches with the target as source: same scope, other image.
-func runsTarget(p *v1alpha1.ImagePatch, pod *corev1.Pod) bool {
+func runsTarget(p *patch, pod *corev1.Pod) bool {
+	spec := *p.spec
+	spec.Source = p.spec.Target
 	q := *p
-	q.Spec.Source = p.Spec.Target
+	q.spec = &spec
 	return Matches(&q, pod)
 }
 
@@ -231,7 +321,7 @@ func podReady(pod *corev1.Pod) bool {
 func (s *pass) swapped(pod *corev1.Pod) (statuses []corev1.ContainerStatus, ready bool) {
 	names := map[string]bool{}
 	for _, c := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
-		if c.Image == s.p.Spec.Target {
+		if c.Image == s.p.spec.Target {
 			names[c.Name] = true
 		}
 	}
@@ -324,7 +414,7 @@ func (s *pass) evictable(ctx context.Context, pod *corev1.Pod) bool {
 
 // count fills the counters and returns the Pods that may be evicted now.
 func (s *pass) count(ctx context.Context) []*corev1.Pod {
-	st := &s.p.Status
+	st := s.p.status
 	st.Matching, st.Patched, st.Skipped = 0, 0, 0
 	var cands []*corev1.Pod
 	for i := range s.pods {
@@ -382,13 +472,13 @@ func roundRobin(pods []*corev1.Pod, last string) []*corev1.Pod {
 }
 
 func (s *pass) evict(ctx context.Context, cands []*corev1.Pod) error {
-	st := &s.p.Status
-	// Owners with an eviction in flight under any ImagePatch, or with a Pod still going away.
+	st := s.p.status
+	// Owners with an eviction in flight under any patch, or with a Pod still going away.
 	// Keyed with the namespace, so a Pod forged in one namespace cannot keep another namespace's owner busy.
 	busy := map[string]bool{}
 	key := func(ns string, uid types.UID) string { return ns + "/" + string(uid) }
 	for _, q := range s.all {
-		for _, rec := range q.Status.InFlight {
+		for _, rec := range q.status.InFlight {
 			busy[key(rec.Namespace, rec.OwnerUID)] = true
 		}
 	}
@@ -400,7 +490,7 @@ func (s *pass) evict(ctx context.Context, cands []*corev1.Pod) error {
 	attempts, refused := 0, 0
 	for _, pod := range roundRobin(cands, st.LastNamespace) {
 		o := controllerOf(pod)
-		if len(st.InFlight) >= int(s.p.Spec.Rollout.MaxConcurrent) || attempts >= maxAttempts {
+		if len(st.InFlight) >= int(s.p.spec.Rollout.MaxConcurrent) || attempts >= maxAttempts {
 			break
 		}
 		if busy[key(pod.Namespace, o.UID)] {
@@ -437,7 +527,7 @@ func (s *pass) evict(ctx context.Context, cands []*corev1.Pod) error {
 		if err := s.r.Reader.Get(ctx, client.ObjectKeyFromObject(pod), &live); err == nil && live.DeletionTimestamp != nil {
 			st.InFlight[len(st.InFlight)-1].Time = deletionRequested(&live)
 		}
-		s.r.Recorder.Eventf(s.p, nil, corev1.EventTypeNormal, "Evicted", "Evict", "evicted Pod %s/%s", pod.Namespace, pod.Name)
+		s.r.Recorder.Eventf(s.p.obj, nil, corev1.EventTypeNormal, "Evicted", "Evict", "evicted Pod %s/%s", pod.Namespace, pod.Name)
 	}
 	// shortcut: at most maxAttempts evictions per reconcile, so more than that many refused Pods in one namespace delay the rest; upgrade when PDB-heavy clusters show it.
 	if attempts > 0 {
@@ -449,15 +539,15 @@ func (s *pass) evict(ctx context.Context, cands []*corev1.Pod) error {
 // resolve settles the in-flight records and looks for pull errors and for Pod creations that admission denied.
 func (s *pass) resolve(ctx context.Context, rss []appsv1.ReplicaSet) {
 	var keep []v1alpha1.InFlightEviction
-	for i := range s.p.Status.InFlight {
-		rec := &s.p.Status.InFlight[i]
+	for i := range s.p.status.InFlight {
+		rec := &s.p.status.InFlight[i]
 		if !s.failed(rec.Namespace) && !s.settled(ctx, rec) {
 			keep = append(keep, *rec)
 		}
 	}
-	s.p.Status.InFlight = keep
+	s.p.status.InFlight = keep
 
-	timeout := s.p.Spec.Rollout.ReadyTimeout.Duration
+	timeout := s.p.spec.Rollout.ReadyTimeout.Duration
 	for i := range s.pods {
 		pod := &s.pods[i]
 		if pod.DeletionTimestamp != nil || !runsTarget(s.p, pod) || s.now.Sub(pod.CreationTimestamp.Time) < timeout {
@@ -482,11 +572,11 @@ func (s *pass) resolve(ctx context.Context, rss []appsv1.ReplicaSet) {
 		for _, c := range rs.Status.Conditions {
 			// The condition is not refreshed while failures go on, so an older one counts from this version's activation.
 			since := c.LastTransitionTime.Time
-			if act := meta.FindStatusCondition(s.p.Status.Conditions, "Active").LastTransitionTime.Time; act.After(since) {
+			if act := meta.FindStatusCondition(s.p.status.Conditions, "Active").LastTransitionTime.Time; act.After(since) {
 				since = act
 			}
 			if c.Type == appsv1.ReplicaSetReplicaFailure && c.Status == corev1.ConditionTrue && c.Reason == "FailedCreate" &&
-				(strings.Contains(c.Message, s.p.Spec.Target) || s.now.Sub(since) >= timeout) {
+				(strings.Contains(c.Message, s.p.spec.Target) || s.now.Sub(since) >= timeout) {
 				reason := strings.Join(strings.Fields(fmt.Sprintf("ReplicaSet %s cannot create Pods: %s", rs.Name, c.Message)), " ")
 				if len(reason) > 500 {
 					reason = strings.ToValidUTF8(reason[:500], "")
@@ -499,8 +589,9 @@ func (s *pass) resolve(ctx context.Context, rss []appsv1.ReplicaSet) {
 
 // settled reports whether the record is done (or void) and fails the namespace when the replacement does not come up.
 func (s *pass) settled(ctx context.Context, rec *v1alpha1.InFlightEviction) bool {
-	timeout := s.p.Spec.Rollout.ReadyTimeout.Duration
-	if i := slices.IndexFunc(s.pods, func(pod corev1.Pod) bool { return pod.UID == rec.PodUID }); i >= 0 {
+	timeout := s.p.spec.Rollout.ReadyTimeout.Duration
+	// The namespace too: an ImagePatch status may name the UID of a Pod elsewhere.
+	if i := slices.IndexFunc(s.pods, func(pod corev1.Pod) bool { return pod.Namespace == rec.Namespace && pod.UID == rec.PodUID }); i >= 0 {
 		old := &s.pods[i]
 		switch {
 		case old.DeletionTimestamp == nil:
@@ -534,7 +625,7 @@ func (s *pass) settled(ctx context.Context, rec *v1alpha1.InFlightEviction) bool
 	if repl != nil {
 		if Matches(s.p, repl) {
 			if repl.Generation == 1 { // created on the source: an image edited in place bumps the generation
-				meta.RemoveStatusCondition(&s.p.Status.Conditions, "Swapping") // new evidence restarts the stall window
+				meta.RemoveStatusCondition(&s.p.status.Conditions, "Swapping") // new evidence restarts the stall window
 				s.setSwapping(metav1.ConditionFalse, "PolicyNotApplied", fmt.Sprintf("replacement Pod %s/%s was not swapped", repl.Namespace, repl.Name))
 			}
 			return true
@@ -561,12 +652,16 @@ func (s *pass) settled(ctx context.Context, rec *v1alpha1.InFlightEviction) bool
 // cleanup deletes (not evicts) the unready patched Pods of failed namespaces so their owners recreate them on the source.
 func (s *pass) cleanup(ctx context.Context) {
 	recent := map[string]bool{} // later, an unready patched Pod is more likely a healthy one blipping than a broken target
-	for _, f := range s.p.Status.FailedNamespaces {
+	for _, f := range s.p.status.FailedNamespaces {
 		recent[f.Name] = s.now.Sub(f.Time.Time) < cleanupWindow
+	}
+	annotation := annotationPrefix + s.p.Name
+	if s.p.cluster {
+		annotation = "cluster." + annotation // the policies write different keys because names of the two kinds can collide
 	}
 	for i := range s.pods {
 		pod := &s.pods[i]
-		if _, ok := pod.Annotations[annotationPrefix+s.p.Name]; !ok || pod.DeletionTimestamp != nil || !recent[pod.Namespace] ||
+		if _, ok := pod.Annotations[annotation]; !ok || pod.DeletionTimestamp != nil || !recent[pod.Namespace] ||
 			controllerOf(pod) == nil || !runsTarget(s.p, pod) || podReady(pod) {
 			continue
 		}

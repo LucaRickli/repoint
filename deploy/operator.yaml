@@ -15,10 +15,10 @@ metadata:
   name: repoint
 rules:
   - apiGroups: [repoint.rickli.dev]
-    resources: [imagepatches]
+    resources: [imagepatches, clusterimagepatches]
     verbs: [get, list, watch]
   - apiGroups: [repoint.rickli.dev]
-    resources: [imagepatches/status]
+    resources: [imagepatches/status, clusterimagepatches/status]
     verbs: [update, patch]
   - apiGroups: [""]
     resources: [pods]
@@ -51,6 +51,31 @@ subjects:
   - kind: ServiceAccount
     name: repoint
     namespace: repoint-system
+---
+# The admission policies act on the status of a patch, so nobody but the operator's ServiceAccount may set it, whatever RBAC on patches they hold.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: repoint-status
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [repoint.rickli.dev]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [imagepatches/status, clusterimagepatches/status]
+  failurePolicy: Fail
+  validations:
+    - expression: request.userInfo.username == 'system:serviceaccount:repoint-system:repoint'
+      message: only the repoint operator writes the status of a patch
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: repoint-status
+spec:
+  policyName: repoint-status
+  validationActions: [Deny]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
